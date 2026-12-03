@@ -408,12 +408,42 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
 
     history_items = plex.history(**history_args)
     history_events = {}
+    keyless_events = {}
     for item in history_items:
-        rating_key = positive_id(getattr(item, "ratingKey", None))
         viewed_at = _plex_history_timestamp(getattr(item, "viewedAt", None))
-        history_events[rating_key] = max(
-            viewed_at, history_events.get(rating_key, 0)
-        )
+        raw_rating_key = getattr(item, "ratingKey", None)
+        if raw_rating_key not in (None, ""):
+            rating_key = positive_id(raw_rating_key)
+            history_events[rating_key] = max(
+                viewed_at, history_events.get(rating_key, 0)
+            )
+            continue
+
+        raw_data = getattr(item, "_data", None)
+        attributes = getattr(raw_data, "attrib", {}) if raw_data is not None else {}
+        history_key = attributes.get("historyKey")
+        if not isinstance(history_key, str) or not history_key:
+            history_key = (
+                f"fallback:{viewed_at}:"
+                f"{_normalized_series_title(attributes.get('grandparentTitle'))}:"
+                f"{attributes.get('parentIndex', '')}:{attributes.get('index', '')}"
+            )
+
+        def optional_number(value):
+            try:
+                number = int(value)
+                return number if number >= 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        keyless_events[history_key] = {
+            "history_key": history_key,
+            "viewed_at": viewed_at,
+            "series_title": str(attributes.get("grandparentTitle") or ""),
+            "episode_title": str(attributes.get("title") or ""),
+            "season_number": optional_number(attributes.get("parentIndex")),
+            "episode_number": optional_number(attributes.get("index")),
+        }
 
     batch = []
     fetched_metadata = set()
@@ -454,9 +484,14 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
             )
             fetched_metadata.add(rating_key)
 
-    if batch:
-        commit_history_batch(state_path, batch)
-    state = load_state(state_path)
+    if batch or keyless_events:
+        commit_history_batch(
+            state_path, batch, keyless_events=keyless_events.values()
+        )
+    if sonarr_client is not None:
+        state = _reconcile_keyless_sonarr(state_path, sonarr_client)
+    else:
+        state = load_state(state_path)
 
     eligible = Eligibility()
     eligible.history_state_path = state_path
