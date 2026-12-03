@@ -198,13 +198,7 @@ def commit_history_batch(path, events):
             state["pending"][key] = {
                 "rating_key": rating_key,
                 "viewed_at": viewed_at,
-                **(metadata or (
-                    {
-                        field: pending[field]
-                        for field in metadata_fields
-                        if field in pending
-                    } if pending else {}
-                )),
+                **metadata,
             }
         elif viewed_at == pending["viewed_at"] and metadata:
             pending.update(metadata)
