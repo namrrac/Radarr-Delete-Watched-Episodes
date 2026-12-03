@@ -341,12 +341,20 @@ def _reconcile_keyless_sonarr(state_path, client):
             continue
 
         episode = matches[0]
-        has_file = (
-            episode.get("hasFile") is True
-            and episode.get("episodeFileId") not in (None, 0, "0")
-        )
-        if not has_file:
+        has_file_flag = episode.get("hasFile")
+        episode_file_id = episode.get("episodeFileId")
+        if has_file_flag is False and episode_file_id in (None, 0, "0"):
             resolutions.append({"history_key": history_key, "status": "no_file"})
+            continue
+        if (
+            has_file_flag is not True
+            or episode_file_id in (None, 0, "0")
+        ):
+            resolutions.append({
+                "history_key": history_key,
+                "status": "unresolved",
+                "reason": "Sonarr file status is incomplete or inconsistent",
+            })
             continue
 
         try:
@@ -563,8 +571,7 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
             )
             continue
         if (
-            (last_viewed is not None and last_viewed < record["viewed_at"])
-            or current_metadata is None
+            current_metadata is None
             or current_metadata["series_tvdb"] != series_id
             or current_metadata["episode_tvdb"] != episode_id
             or not current_metadata["complete"]
