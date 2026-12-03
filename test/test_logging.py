@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 import delete_watched_episodes as runner
-from run_logging import configure_logging
+from run_logging import configure_logging, report_events
 
 
 def preview(env, client):
@@ -215,3 +215,24 @@ def test_help_does_not_create_logs(env, capsys):
     assert result.value.code == 0
     assert "--apply" in capsys.readouterr().out
     assert not Path(env["LOG_FILE"]).parent.exists()
+
+
+
+def test_authorization_policy_exclusions_are_summarized():
+    exclusions = [
+        f"Series 10, episode {number} retained: authorization policy."
+        for number in range(25)
+    ]
+    events = list(report_events({
+        "mode": "preview",
+        "planned_files": 0,
+        "planned_bytes": 0,
+        "results": [],
+        "exclusions": exclusions,
+    }))
+    messages = [message for _, message in events]
+    assert messages.count(
+        "25 episode(s) retained by authorization policy; individual routine exclusions are summarized."
+    ) == 1
+    assert not any("Series 10" in message for message in messages)
+    assert any("Dry run complete: 0 file(s)" in message for message in messages)
