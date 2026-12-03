@@ -868,7 +868,10 @@ def discover_eligible(env, *, sonarr_client=None):
         if sonarr_client is None:
             raise CleanupError("Sonarr client is required for Plex discovery.")
         return discover_plex(
-            env, days, sonarr_tags=sonarr_series_tags(sonarr_client)
+            env,
+            days,
+            sonarr_tags=sonarr_series_tags(sonarr_client),
+            sonarr_client=sonarr_client,
         )
     if service == "jellyfin":
         return discover_jellyfin(env, days, sonarr_client=sonarr_client)
@@ -996,12 +999,21 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
                     for event in eligible.history_records.get(
                         (tvdb_id, episode_tvdb), []
                     ):
-                        complete_pending(
-                            eligible.history_state_path,
-                            event["rating_key"],
-                            event["viewed_at"],
-                            completed_at,
-                        )
+                        if "keyless_key" in event:
+                            complete_keyless_pending(
+                                eligible.history_state_path,
+                                tvdb_id,
+                                episode_tvdb,
+                                event["viewed_at"],
+                                completed_at,
+                            )
+                        else:
+                            complete_pending(
+                                eligible.history_state_path,
+                                event["rating_key"],
+                                event["viewed_at"],
+                                completed_at,
+                            )
         report_result(
             {
                 "mode": mode,
@@ -1010,6 +1022,7 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
                 "limits": {"max_files": max_files, "max_bytes": max_bytes},
                 "results": results,
                 "exclusions": exclusions,
+                "plex_history": getattr(eligible, "history_summary", {}),
             }
         )
         return (
