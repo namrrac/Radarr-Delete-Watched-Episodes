@@ -32,14 +32,49 @@ def _empty_state():
         "checkpoint": None,
         "pending": {},
         "completed": {},
+        "keyless": {"pending": {}, "unresolved": {}, "resolved": {}, "completed": {}},
     }
 
 
 def _validate_state(state):
-    if not isinstance(state, dict) or set(state) != {
+    if not isinstance(state, dict) or not {
         "version", "checkpoint", "pending", "completed"
-    }:
+    }.issubset(state) or not set(state).issubset({
+        "version", "checkpoint", "pending", "completed", "keyless"
+    }):
         raise CleanupError("Plex history state has an invalid structure.")
+    state.setdefault(
+        "keyless",
+        {"pending": {}, "unresolved": {}, "resolved": {}, "completed": {}},
+    )
+    keyless = state["keyless"]
+    if not isinstance(keyless, dict) or set(keyless) != {
+        "pending", "unresolved", "resolved", "completed"
+    }:
+        raise CleanupError("Plex history state keyless section is invalid.")
+    for section in keyless.values():
+        if not isinstance(section, dict):
+            raise CleanupError("Plex history state keyless records must be objects.")
+    for history_key, record in keyless["unresolved"].items():
+        if not isinstance(history_key, str) or not history_key or not isinstance(record, dict):
+            raise CleanupError("Plex history state unresolved record is invalid.")
+        _timestamp(record.get("viewed_at"), "unresolved viewed_at")
+        for field in ("series_title", "episode_title"):
+            if not isinstance(record.get(field), str):
+                raise CleanupError("Plex history state unresolved title is invalid.")
+    for section in ("pending", "completed"):
+        for identity, record in keyless[section].items():
+            if not isinstance(identity, str) or not isinstance(record, dict):
+                raise CleanupError("Plex history state keyless playback record is invalid.")
+            _rating_key(record.get("series_tvdb"))
+            _rating_key(record.get("episode_tvdb"))
+            _timestamp(record.get("viewed_at"), "keyless viewed_at")
+            if section == "completed":
+                _timestamp(record.get("completed_at"), "keyless completed_at")
+    for history_key, record in keyless["resolved"].items():
+        if not isinstance(history_key, str) or not isinstance(record, dict):
+            raise CleanupError("Plex history state resolved record is invalid.")
+        _timestamp(record.get("viewed_at"), "resolved viewed_at")
 
     if type(state["version"]) is not int or state["version"] != STATE_VERSION:
         raise CleanupError("Plex history state has an unsupported version.")
@@ -148,13 +183,13 @@ def _atomic_write(path, state):
                 pass
 
 
-def commit_history_batch(path, events):
+def commit_history_batch(path, events, *, keyless_events=()):
     """
     Merge a fully validated batch of Plex history events and advance its checkpoint.
 
-    Each event must be a dict containing positive integer rating_key and viewed_at
-    values. The caller should only call this after fetching and validating all
-    current episode metadata for the batch.
+    Rating-key events and keyless history events are persisted atomically with
+    the shared checkpoint. Keyless events remain unresolved until Sonarr identity
+    and file status have been checked.
     """
     state = load_state(path)
     batch = []
@@ -182,7 +217,21 @@ def commit_history_batch(path, events):
                 raise CleanupError("Plex history event completion flag is invalid.")
         batch.append((rating_key, viewed_at, {field: event[field] for field in supplied}))
 
-    if not batch:
+    keyless_batch = []
+    for event in keyless_events:
+        if not isinstance(event, dict):
+            raise CleanupError("Plex returned an invalid keyless history event.")
+        history_key = event.get("history_key")
+        if not isinstance(history_key, str) or not history_key:
+            raise CleanupError("Plex keyless history event has no history key.")
+        viewed_at = _timestamp(event.get("viewed_at"), "keyless event viewed_at")
+        if not isinstance(event.get("series_title"), str) or not isinstance(
+            event.get("episode_title"), str
+        ):
+            raise CleanupError("Plex keyless history event titles are invalid.")
+        keyless_batch.append((history_key, viewed_at, dict(event)))
+
+    if not batch and not keyless_batch:
         return state
 
     for rating_key, viewed_at, metadata in batch:
@@ -203,13 +252,103 @@ def commit_history_batch(path, events):
         elif viewed_at == pending["viewed_at"] and metadata:
             pending.update(metadata)
 
-    newest_event = max(viewed_at for _, viewed_at, _ in batch)
+    for history_key, viewed_at, event in keyless_batch:
+        if history_key in state["keyless"]["resolved"]:
+            continue
+        existing = state["keyless"]["unresolved"].get(history_key)
+        if existing is None or viewed_at >= existing["viewed_at"]:
+            state["keyless"]["unresolved"][history_key] = event
+
+    newest_event = max(
+        [viewed_at for _, viewed_at, _ in batch]
+        + [viewed_at for _, viewed_at, _ in keyless_batch]
+    )
     checkpoint = state["checkpoint"]
     state["checkpoint"] = max(checkpoint or newest_event, newest_event)
 
     _atomic_write(path, state)
     return state
 
+
+
+def reconcile_keyless_history(path, resolutions):
+    """Move durable keyless events into pending, resolved-no-file, or unresolved."""
+    state = load_state(path)
+    for result in resolutions:
+        if not isinstance(result, dict):
+            raise CleanupError("Invalid keyless reconciliation result.")
+        history_key = result.get("history_key")
+        status = result.get("status")
+        if not isinstance(history_key, str) or status not in {
+            "pending", "no_file", "unresolved"
+        }:
+            raise CleanupError("Invalid keyless reconciliation status.")
+        original = state["keyless"]["unresolved"].get(history_key)
+        if original is None:
+            continue
+        if status == "unresolved":
+            original["reason"] = str(result.get("reason", "identity unresolved"))
+            continue
+        state["keyless"]["unresolved"].pop(history_key)
+        if status == "no_file":
+            state["keyless"]["resolved"][history_key] = {
+                "viewed_at": original["viewed_at"],
+                "status": "no_file",
+                "series_title": original["series_title"],
+                "episode_title": original["episode_title"],
+            }
+            continue
+
+        series_tvdb = _rating_key(result.get("series_tvdb"))
+        episode_tvdb = _rating_key(result.get("episode_tvdb"))
+        viewed_at = original["viewed_at"]
+        identity = f"{series_tvdb}:{episode_tvdb}"
+        completed = state["keyless"]["completed"].get(identity)
+        if completed and viewed_at <= completed["viewed_at"]:
+            state["keyless"]["resolved"][history_key] = {
+                "viewed_at": viewed_at, "status": "already_completed"
+            }
+            continue
+        pending = state["keyless"]["pending"].get(identity)
+        if pending is None or viewed_at >= pending["viewed_at"]:
+            state["keyless"]["pending"][identity] = {
+                "series_tvdb": series_tvdb,
+                "episode_tvdb": episode_tvdb,
+                "viewed_at": viewed_at,
+                "history_key": history_key,
+                "series_title": original["series_title"],
+                "episode_title": original["episode_title"],
+                "season_number": original.get("season_number"),
+                "episode_number": original.get("episode_number"),
+                "sonarr_title": result.get("sonarr_title", original["series_title"]),
+                "sonarr_episode_title": result.get(
+                    "sonarr_episode_title", original["episode_title"]
+                ),
+            }
+    _atomic_write(path, state)
+    return state
+
+
+def complete_keyless_pending(path, series_tvdb, episode_tvdb, viewed_at, completed_at):
+    """Complete a keyless Plex playback only after Sonarr confirms file deletion."""
+    state = load_state(path)
+    series_tvdb = _rating_key(series_tvdb)
+    episode_tvdb = _rating_key(episode_tvdb)
+    viewed_at = _timestamp(viewed_at, "viewed_at")
+    completed_at = _timestamp(completed_at, "completed_at")
+    identity = f"{series_tvdb}:{episode_tvdb}"
+    pending = state["keyless"]["pending"].get(identity)
+    if pending is None or pending["viewed_at"] != viewed_at:
+        return False
+    state["keyless"]["pending"].pop(identity)
+    state["keyless"]["completed"][identity] = {
+        "series_tvdb": series_tvdb,
+        "episode_tvdb": episode_tvdb,
+        "viewed_at": viewed_at,
+        "completed_at": completed_at,
+    }
+    _atomic_write(path, state)
+    return True
 
 def complete_pending(path, rating_key, viewed_at, completed_at):
     """
