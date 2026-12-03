@@ -397,6 +397,55 @@ def discover_plex(env, days, sonarr_tags=None):
             )
             continue
 
+        # Refresh only records that are actually deletion candidates. This
+        # catches active/in-progress playback and a newer lastViewedAt without
+        # refetching every unauthorized pending history item on every run.
+        episode, last_viewed, current_metadata = _plex_history_metadata(
+            plex, rating_key
+        )
+        if last_viewed is not None and last_viewed > record["viewed_at"]:
+            refreshed = {
+                "rating_key": rating_key,
+                "viewed_at": last_viewed,
+            }
+            if current_metadata:
+                refreshed.update(current_metadata)
+            commit_history_batch(state_path, [refreshed])
+            eligible.exclusions.append(
+                f"Plex series {series_id}, episode {episode_id} retained: watched again; retention restarted."
+            )
+            continue
+        if (
+            last_viewed != record["viewed_at"]
+            or current_metadata is None
+            or current_metadata["series_tvdb"] != series_id
+            or current_metadata["episode_tvdb"] != episode_id
+            or not current_metadata["complete"]
+        ):
+            eligible.exclusions.append(
+                f"Plex series {series_id}, episode {episode_id} retained: current Plex watch metadata changed or is incomplete."
+            )
+            continue
+        current_genres = set(current_metadata["genres"])
+        if "Keep" in current_genres:
+            eligible.exclusions.append(
+                f"Series {series_id}, episode {episode_id} retained: Keep genre."
+            )
+            continue
+        if (
+            delete_default == "false"
+            and "Delete" not in current_genres
+            and "delete" not in tags
+        ):
+            eligible.exclusions.append(
+                f"Series {series_id}, episode {episode_id} retained: authorization policy."
+            )
+            continue
+        commit_history_batch(
+            state_path,
+            [{"rating_key": rating_key, "viewed_at": record["viewed_at"], **current_metadata}],
+        )
+
         eligible.setdefault(series_id, set()).add(episode_id)
         eligible.history_records.setdefault((series_id, episode_id), []).append(
             {"rating_key": rating_key, "viewed_at": record["viewed_at"]}
