@@ -25,6 +25,7 @@ class Eligibility(dict):
         self.exclusions = []
         self.history_records = {}
         self.history_state_path = None
+        self.history_summary = {}
 
 
 def sonarr_series_tags(client):
