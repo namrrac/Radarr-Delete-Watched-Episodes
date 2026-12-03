@@ -63,8 +63,28 @@ def _validate_state(state):
                 if section == "completed"
                 else {"rating_key", "viewed_at"}
             )
-            if set(record) != expected:
+            allowed = expected | (
+                {"series_tvdb", "episode_tvdb", "genres", "show_rating_key", "complete"}
+                if section == "pending"
+                else set()
+            )
+            if not expected.issubset(record) or not set(record).issubset(allowed):
                 raise CleanupError(f"Plex history state {section} record is incomplete.")
+
+            if section == "pending" and set(record) != expected:
+                metadata_fields = {
+                    "series_tvdb", "episode_tvdb", "genres", "show_rating_key", "complete"
+                }
+                if not metadata_fields.issubset(record):
+                    raise CleanupError("Plex history state pending metadata is incomplete.")
+                for field in ("series_tvdb", "episode_tvdb", "show_rating_key"):
+                    _rating_key(record[field])
+                if not isinstance(record["genres"], list) or not all(
+                    isinstance(item, str) for item in record["genres"]
+                ):
+                    raise CleanupError("Plex history state pending genres are invalid.")
+                if type(record["complete"]) is not bool:
+                    raise CleanupError("Plex history state pending completion flag is invalid.")
 
             if type(record["rating_key"]) is not int or record["rating_key"] != rating_key:
                 raise CleanupError(f"Plex history state {section} rating key is inconsistent.")
@@ -140,17 +160,32 @@ def commit_history_batch(path, events):
     batch = []
 
     # Validate the entire batch before changing or writing state.
+    metadata_fields = {
+        "series_tvdb", "episode_tvdb", "genres", "show_rating_key", "complete"
+    }
     for event in events:
         if not isinstance(event, dict):
             raise CleanupError("Plex history returned an invalid event.")
         rating_key = _rating_key(event.get("rating_key"))
         viewed_at = _timestamp(event.get("viewed_at"), "event viewed_at")
-        batch.append((rating_key, viewed_at))
+        supplied = set(event) - {"rating_key", "viewed_at"}
+        if supplied and supplied != metadata_fields:
+            raise CleanupError("Plex history event metadata is incomplete.")
+        if supplied:
+            for field in ("series_tvdb", "episode_tvdb", "show_rating_key"):
+                _rating_key(event[field])
+            if not isinstance(event["genres"], list) or not all(
+                isinstance(item, str) for item in event["genres"]
+            ):
+                raise CleanupError("Plex history event genres are invalid.")
+            if type(event["complete"]) is not bool:
+                raise CleanupError("Plex history event completion flag is invalid.")
+        batch.append((rating_key, viewed_at, {field: event[field] for field in supplied}))
 
     if not batch:
         return state
 
-    for rating_key, viewed_at in batch:
+    for rating_key, viewed_at, metadata in batch:
         key = str(rating_key)
         completed = state["completed"].get(key)
 
@@ -163,7 +198,16 @@ def commit_history_batch(path, events):
             state["pending"][key] = {
                 "rating_key": rating_key,
                 "viewed_at": viewed_at,
+                **(metadata or (
+                    {
+                        field: pending[field]
+                        for field in metadata_fields
+                        if field in pending
+                    } if pending else {}
+                )),
             }
+        elif viewed_at == pending["viewed_at"] and metadata:
+            pending.update(metadata)
 
     newest_event = max(viewed_at for _, viewed_at in batch)
     checkpoint = state["checkpoint"]
