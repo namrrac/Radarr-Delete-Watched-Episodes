@@ -221,6 +221,53 @@ def _plex_history_timestamp(value):
     return positive_id(value)
 
 
+def _plex_history_metadata(plex, rating_key):
+    """Fetch and validate one episode only when a history event is new or uncached."""
+    episode = plex.fetchItem(rating_key)
+    if (
+        getattr(episode, "type", None) != "episode"
+        or positive_id(getattr(episode, "ratingKey", None)) != rating_key
+    ):
+        raise CleanupError(
+            f"Plex history item {rating_key} did not resolve to the expected episode."
+        )
+
+    raw_data = getattr(episode, "_data", None)
+    raw_last_viewed = (
+        raw_data.attrib.get("lastViewedAt") if raw_data is not None else None
+    )
+    try:
+        last_viewed = positive_id(raw_last_viewed)
+    except ValueError:
+        last_viewed = None
+
+    show = episode.show()
+    series_id = _tvdb(getattr(show, "guids", []))
+    episode_id = _tvdb(getattr(episode, "guids", []))
+    genres = sorted(
+        {
+            genre.tag
+            for genre in (getattr(show, "genres", []) or [])
+            if isinstance(getattr(genre, "tag", None), str)
+        }
+    )
+    show_rating_key = positive_id(getattr(show, "ratingKey", None))
+    metadata = None
+    if series_id and episode_id:
+        metadata = {
+            "series_tvdb": series_id,
+            "episode_tvdb": episode_id,
+            "genres": genres,
+            "show_rating_key": show_rating_key,
+            "complete": (
+                last_viewed is not None
+                and getattr(episode, "viewCount", 0) > 0
+                and getattr(episode, "viewOffset", None) == 0
+            ),
+        }
+    return episode, last_viewed, metadata
+
+
 def discover_plex(env, days, sonarr_tags=None):
     """Discover watched episodes from Plex history, without scanning the library."""
     watch_policy(env, "plex")
@@ -263,66 +310,44 @@ def discover_plex(env, days, sonarr_tags=None):
             viewed_at, history_events.get(rating_key, 0)
         )
 
-    metadata = {}
     batch = []
+    fetched_metadata = {}
     for rating_key, event_time in sorted(history_events.items()):
-        completed = state["completed"].get(str(rating_key))
+        key = str(rating_key)
+        completed = state["completed"].get(key)
         if completed and event_time <= completed["viewed_at"]:
-            # Old history is still included in the batch so the checkpoint can
-            # move forward, but completed playback does not need refetching.
             batch.append({"rating_key": rating_key, "viewed_at": event_time})
             continue
 
-        episode = plex.fetchItem(rating_key)
-        if (
-            getattr(episode, "type", None) != "episode"
-            or positive_id(getattr(episode, "ratingKey", None)) != rating_key
-        ):
-            raise CleanupError(
-                f"Plex history item {rating_key} did not resolve to the expected episode."
-            )
+        pending = state["pending"].get(key)
+        has_cached_metadata = pending and "series_tvdb" in pending
+        if pending and event_time <= pending["viewed_at"] and has_cached_metadata:
+            continue
 
-        raw_last_viewed = getattr(episode, "_data", None)
-        raw_last_viewed = (
-            raw_last_viewed.attrib.get("lastViewedAt")
-            if raw_last_viewed is not None
-            else None
-        )
-        try:
-            last_viewed = positive_id(raw_last_viewed)
-        except ValueError:
-            last_viewed = None
-
+        episode, last_viewed, metadata = _plex_history_metadata(plex, rating_key)
         effective_time = max(event_time, last_viewed or 0)
-        metadata[rating_key] = (episode, last_viewed)
-        batch.append({"rating_key": rating_key, "viewed_at": effective_time})
+        event = {"rating_key": rating_key, "viewed_at": effective_time}
+        if metadata:
+            event.update(metadata)
+        batch.append(event)
+        fetched_metadata[rating_key] = (episode, metadata)
 
-    # Existing pending events remain candidates even when they fall outside
-    # the history overlap. Refresh their metadata so a later rewatch resets
-    # the grace period and stale/deleted Plex items cannot authorize cleanup.
+    # Upgrade pending records written by the original state format. Once their
+    # TVDB identity and genres are cached, later runs need not refetch every item.
     for key, record in state["pending"].items():
         rating_key = positive_id(key)
-        if rating_key in metadata:
+        if "series_tvdb" in record or rating_key in fetched_metadata:
             continue
-        episode = plex.fetchItem(rating_key)
-        if (
-            getattr(episode, "type", None) != "episode"
-            or positive_id(getattr(episode, "ratingKey", None)) != rating_key
-        ):
-            raise CleanupError(
-                f"Pending Plex history item {rating_key} did not resolve to the expected episode."
+        episode, last_viewed, metadata = _plex_history_metadata(plex, rating_key)
+        if metadata:
+            batch.append(
+                {
+                    "rating_key": rating_key,
+                    "viewed_at": max(record["viewed_at"], last_viewed or 0),
+                    **metadata,
+                }
             )
-        raw_data = getattr(episode, "_data", None)
-        raw_last_viewed = (
-            raw_data.attrib.get("lastViewedAt") if raw_data is not None else None
-        )
-        try:
-            last_viewed = positive_id(raw_last_viewed)
-        except ValueError:
-            last_viewed = None
-        metadata[rating_key] = (episode, last_viewed)
-        if last_viewed is not None and last_viewed > record["viewed_at"]:
-            batch.append({"rating_key": rating_key, "viewed_at": last_viewed})
+            fetched_metadata[rating_key] = (episode, metadata)
 
     if batch:
         commit_history_batch(state_path, batch)
@@ -331,71 +356,32 @@ def discover_plex(env, days, sonarr_tags=None):
     eligible = Eligibility()
     eligible.history_state_path = state_path
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    show_cache = {}
 
     for key, record in sorted(
         state["pending"].items(), key=lambda pair: (pair[1]["viewed_at"], pair[0])
     ):
         rating_key = positive_id(key)
-        cached = metadata.get(rating_key)
-        if cached is None:
-            # A pending event may have been written by an earlier run while
-            # Plex was temporarily unavailable. Resolve it before considering it.
-            episode = plex.fetchItem(rating_key)
-            if (
-                getattr(episode, "type", None) != "episode"
-                or positive_id(getattr(episode, "ratingKey", None)) != rating_key
-            ):
-                raise CleanupError(
-                    f"Pending Plex history item {rating_key} did not resolve to the expected episode."
-                )
-            raw_data = getattr(episode, "_data", None)
-            raw_last_viewed = (
-                raw_data.attrib.get("lastViewedAt") if raw_data is not None else None
-            )
-            try:
-                last_viewed = positive_id(raw_last_viewed)
-            except ValueError:
-                last_viewed = None
-            metadata[rating_key] = (episode, last_viewed)
-            cached = metadata[rating_key]
-
-        episode, last_viewed = cached
-        if last_viewed is None or last_viewed != record["viewed_at"]:
+        if "series_tvdb" not in record:
             eligible.exclusions.append(
-                f"Plex episode {rating_key} retained: current watch timestamp is missing or inconsistent."
-            )
-            continue
-        if (
-            getattr(episode, "viewCount", 0) <= 0
-            or getattr(episode, "viewOffset", None) != 0
-            or datetime.fromtimestamp(last_viewed, timezone.utc) >= cutoff
-        ):
-            eligible.exclusions.append(
-                f"Plex episode {rating_key} retained: unwatched, in progress or inside retention."
+                f"Plex episode {rating_key} retained: missing or ambiguous TVDB identifiers."
             )
             continue
 
-        show = episode.show()
-        show_key = positive_id(getattr(show, "ratingKey", None))
-        if show_key not in show_cache:
-            show_cache[show_key] = show
-        show = show_cache[show_key]
-
-        series_id = _tvdb(getattr(show, "guids", []))
-        episode_id = _tvdb(getattr(episode, "guids", []))
-        if not series_id or not episode_id:
-            eligible.exclusions.append(
-                f"Skipping Plex episode '{getattr(episode, 'title', rating_key)}': "
-                "missing or ambiguous TVDB identifiers."
-            )
-            continue
-
-        genres = {
-            getattr(genre, "tag", None)
-            for genre in (getattr(show, "genres", []) or [])
-        }
+        series_id = record["series_tvdb"]
+        episode_id = record["episode_tvdb"]
+        genres = set(record["genres"])
         tags = (sonarr_tags or {}).get(series_id, set())
+
+        if not record["complete"]:
+            eligible.exclusions.append(
+                f"Plex series {series_id}, episode {episode_id} retained: unwatched or in progress."
+            )
+            continue
+        if datetime.fromtimestamp(record["viewed_at"], timezone.utc) >= cutoff:
+            eligible.exclusions.append(
+                f"Plex series {series_id}, episode {episode_id} retained: inside retention."
+            )
+            continue
         if "Keep" in genres or "keep" in tags:
             eligible.exclusions.append(
                 f"Series {series_id}, episode {episode_id} retained: Keep policy."
