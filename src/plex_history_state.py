@@ -330,6 +330,10 @@ def reconcile_keyless_history(path, resolutions):
                     "sonarr_episode_title", original["episode_title"]
                 ),
             }
+        else:
+            state["keyless"]["resolved"][history_key] = {
+                "viewed_at": viewed_at, "status": "superseded"
+            }
     _atomic_write(path, state)
     return state
 
