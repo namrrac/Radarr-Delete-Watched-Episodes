@@ -145,6 +145,58 @@ def test_plex_default_delete_still_respects_sonarr_keep(env, plex_client):
     ) == {}
 
 
+def test_plex_pending_history_metadata_is_cached_between_previews(
+    env, plex_client
+):
+    server, _, show, _ = plex_client
+    show.genres = []
+
+    assert runner.discover_plex(env, 2) == {}
+    first_fetches = server.fetchItem.call_count
+    state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
+    assert all("series_tvdb" in item for item in state["pending"].values())
+    assert first_fetches == 2
+
+    assert runner.discover_plex(env, 2) == {}
+    assert server.fetchItem.call_count == first_fetches
+
+
+def test_plex_sonarr_delete_tag_authorizes_cached_pending_history(
+    env, plex_client
+):
+    server, _, show, _ = plex_client
+    show.genres = []
+    assert runner.discover_plex(env, 2) == {}
+
+    eligible = runner.discover_plex(env, 2, sonarr_tags={99: {"delete"}})
+    assert eligible == {99: {101, 102}}
+    assert server.library.section.return_value.search.call_count == 0
+
+
+def test_plex_rewatch_resets_pending_grace_period(env, plex_client):
+    server, episodes, _, _ = plex_client
+    assert runner.discover_plex(env, 2) == {99: {101, 102}}
+
+    rewatched_at = int(NOW.timestamp())
+    episodes[0]._data.set("lastViewedAt", str(rewatched_at))
+    episodes[0]._loadData(episodes[0]._data)
+
+    eligible = runner.discover_plex(env, 2)
+    assert eligible == {99: {102}}
+    state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
+    assert state["pending"]["1"]["viewed_at"] == rewatched_at
+
+
+def test_plex_history_batch_does_not_advance_on_metadata_failure(env, plex_client):
+    server, _, _, _ = plex_client
+    server.fetchItem.side_effect = RuntimeError("fixture metadata failure")
+
+    with pytest.raises(RuntimeError):
+        runner.discover_plex(env, 2)
+
+    assert not Path(env["PLEX_HISTORY_STATE_FILE"]).exists()
+
+
 def test_plex_history_deduplicates_repeated_rating_keys(env, plex_client):
     server, episodes, _, _ = plex_client
     server.history.side_effect = lambda **kwargs: [
