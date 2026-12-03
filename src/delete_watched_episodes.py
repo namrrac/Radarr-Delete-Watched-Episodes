@@ -269,7 +269,111 @@ def _plex_history_metadata(plex, rating_key):
     return episode, last_viewed, metadata
 
 
-def discover_plex(env, days, sonarr_tags=None):
+def _normalized_series_title(value):
+    return " ".join(str(value or "").casefold().split())
+
+
+def _reconcile_keyless_sonarr(state_path, client):
+    """Retry durable keyless Plex history against Sonarr's current records."""
+    state = load_state(state_path)
+    unresolved = state["keyless"]["unresolved"]
+    if not unresolved:
+        return state
+
+    series_list = client.get_series()
+    if not isinstance(series_list, list):
+        raise CleanupError("Sonarr series lookup must return a list.")
+    series_index = {}
+    for series in series_list:
+        if not isinstance(series, dict):
+            continue
+        series_id = positive_id(series.get("id"))
+        aliases = [series.get("title", "")]
+        aliases.extend(
+            item.get("title", "") if isinstance(item, dict) else item
+            for item in (series.get("alternateTitles") or [])
+        )
+        for alias in aliases:
+            title_key = _normalized_series_title(alias)
+            if title_key:
+                series_index.setdefault(title_key, {})[series_id] = series
+
+    episode_cache = {}
+    resolutions = []
+    for history_key, event in unresolved.items():
+        matches = list(
+            series_index.get(_normalized_series_title(event.get("series_title")), {}).values()
+        )
+        if len(matches) != 1:
+            reason = "no Sonarr series title match" if not matches else "ambiguous Sonarr series title"
+            resolutions.append({
+                "history_key": history_key, "status": "unresolved", "reason": reason
+            })
+            continue
+
+        series = matches[0]
+        try:
+            season = int(event.get("season_number"))
+            number = int(event.get("episode_number"))
+            if season < 0 or number <= 0:
+                raise ValueError()
+        except (TypeError, ValueError):
+            resolutions.append({
+                "history_key": history_key,
+                "status": "unresolved",
+                "reason": "missing or invalid season/episode number",
+            })
+            continue
+
+        series_id = positive_id(series.get("id"))
+        if series_id not in episode_cache:
+            episodes = client.get_episode(id_=series_id, series=True)
+            if not isinstance(episodes, list):
+                raise CleanupError("Sonarr episode lookup must return a list.")
+            episode_cache[series_id] = episodes
+        matches = [
+            item for item in episode_cache[series_id]
+            if item.get("seasonNumber") == season and item.get("episodeNumber") == number
+        ]
+        if len(matches) != 1:
+            reason = "Sonarr episode not found" if not matches else "ambiguous Sonarr episode"
+            resolutions.append({
+                "history_key": history_key, "status": "unresolved", "reason": reason
+            })
+            continue
+
+        episode = matches[0]
+        has_file = (
+            episode.get("hasFile") is True
+            and episode.get("episodeFileId") not in (None, 0, "0")
+        )
+        if not has_file:
+            resolutions.append({"history_key": history_key, "status": "no_file"})
+            continue
+
+        try:
+            series_tvdb = positive_id(series.get("tvdbId"))
+            episode_tvdb = positive_id(episode.get("tvdbId"))
+        except CleanupError:
+            resolutions.append({
+                "history_key": history_key,
+                "status": "unresolved",
+                "reason": "Sonarr series or episode has no valid TVDB ID",
+            })
+            continue
+        resolutions.append({
+            "history_key": history_key,
+            "status": "pending",
+            "series_tvdb": series_tvdb,
+            "episode_tvdb": episode_tvdb,
+            "sonarr_title": series.get("title", event.get("series_title", "")),
+            "sonarr_episode_title": episode.get("title", event.get("episode_title", "")),
+        })
+
+    return reconcile_keyless_history(state_path, resolutions) if resolutions else state
+
+
+def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
     """Discover watched episodes from Plex history, without scanning the library."""
     watch_policy(env, "plex")
     delete_default = env.get("DEFAULT_DELETE", "false").lower()
