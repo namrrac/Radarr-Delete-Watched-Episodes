@@ -12,7 +12,7 @@ from uuid import UUID
 
 from cleanup_plan import CleanupError, attach_file_metadata, execute_plans, plan_series, positive_id
 from jellyfin_match import JellyfinMatcher, relative_path, tvdb_id
-from plex_history_state import commit_history_batch, complete_pending, load_state
+from plex_history_state import (commit_history_batch, complete_pending, complete_keyless_pending, load_state, reconcile_keyless_history)
 from run_logging import configure_logging, log_report
 from sonarr_client import create_sonarr_client
 
