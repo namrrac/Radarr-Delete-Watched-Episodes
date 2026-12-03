@@ -260,11 +260,9 @@ def _plex_history_metadata(plex, rating_key):
             "episode_tvdb": episode_id,
             "genres": genres,
             "show_rating_key": show_rating_key,
-            "complete": (
-                last_viewed is not None
-                and getattr(episode, "viewCount", 0) > 0
-                and getattr(episode, "viewOffset", None) == 0
-            ),
+            # A Plex history event is itself Plex's watched decision. Do not
+            # apply a second completion threshold using viewCount or viewOffset.
+            "complete": True,
         }
     return episode, last_viewed, metadata
 
@@ -565,7 +563,7 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
             )
             continue
         if (
-            last_viewed != record["viewed_at"]
+            (last_viewed is not None and last_viewed < record["viewed_at"])
             or current_metadata is None
             or current_metadata["series_tvdb"] != series_id
             or current_metadata["episode_tvdb"] != episode_id
