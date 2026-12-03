@@ -203,7 +203,7 @@ def commit_history_batch(path, events):
         elif viewed_at == pending["viewed_at"] and metadata:
             pending.update(metadata)
 
-    newest_event = max(viewed_at for _, viewed_at in batch)
+    newest_event = max(viewed_at for _, viewed_at, _ in batch)
     checkpoint = state["checkpoint"]
     state["checkpoint"] = max(checkpoint or newest_event, newest_event)
 
