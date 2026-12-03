@@ -356,6 +356,7 @@ def discover_plex(env, days, sonarr_tags=None):
     eligible = Eligibility()
     eligible.history_state_path = state_path
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    state_updates = []
 
     for key, record in sorted(
         state["pending"].items(), key=lambda pair: (pair[1]["viewed_at"], pair[0])
@@ -410,7 +411,7 @@ def discover_plex(env, days, sonarr_tags=None):
             }
             if current_metadata:
                 refreshed.update(current_metadata)
-            commit_history_batch(state_path, [refreshed])
+            state_updates.append(refreshed)
             eligible.exclusions.append(
                 f"Plex series {series_id}, episode {episode_id} retained: watched again; retention restarted."
             )
@@ -441,9 +442,8 @@ def discover_plex(env, days, sonarr_tags=None):
                 f"Series {series_id}, episode {episode_id} retained: authorization policy."
             )
             continue
-        commit_history_batch(
-            state_path,
-            [{"rating_key": rating_key, "viewed_at": record["viewed_at"], **current_metadata}],
+        state_updates.append(
+            {"rating_key": rating_key, "viewed_at": record["viewed_at"], **current_metadata}
         )
 
         eligible.setdefault(series_id, set()).add(episode_id)
@@ -451,6 +451,8 @@ def discover_plex(env, days, sonarr_tags=None):
             {"rating_key": rating_key, "viewed_at": record["viewed_at"]}
         )
 
+    if state_updates:
+        commit_history_batch(state_path, state_updates)
     return eligible
 
 
