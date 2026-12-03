@@ -614,11 +614,10 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
     if state_updates:
         commit_history_batch(state_path, state_updates)
 
-    for event in state["keyless"]["unresolved"].values():
-        reason = event.get("reason", "awaiting Sonarr reconciliation")
+    if state["keyless"]["unresolved"]:
         eligible.exclusions.append(
-            f"Plex history retained: {event.get('series_title', 'Unknown series')} - "
-            f"{event.get('episode_title', 'Unknown episode')}: {reason}."
+            f"Plex history has {len(state['keyless']['unresolved'])} unresolved "
+            "keyless event(s); they are retained in state for retry."
         )
 
     for identity, record in sorted(
