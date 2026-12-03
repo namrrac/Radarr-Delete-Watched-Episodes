@@ -40,6 +40,54 @@ def test_batch_records_pending_and_checkpoint_together(tmp_path):
     assert load_state(path) == state
 
 
+def test_pending_metadata_is_cached_and_refreshed_for_same_playback(tmp_path):
+    path = tmp_path / "history.json"
+    metadata = {
+        "series_tvdb": 99,
+        "episode_tvdb": 101,
+        "genres": ["Delete"],
+        "show_rating_key": 5,
+        "complete": True,
+    }
+    state = commit_history_batch(
+        path,
+        [{"rating_key": 101, "viewed_at": 1000, **metadata}],
+    )
+    assert state["pending"]["101"] == {
+        "rating_key": 101,
+        "viewed_at": 1000,
+        **metadata,
+    }
+
+    updated = {**metadata, "genres": ["Keep", "Delete"]}
+    state = commit_history_batch(
+        path,
+        [{"rating_key": 101, "viewed_at": 1000, **updated}],
+    )
+    assert state["pending"]["101"]["genres"] == ["Keep", "Delete"]
+
+
+def test_new_playback_without_valid_metadata_discards_old_cache(tmp_path):
+    path = tmp_path / "history.json"
+    metadata = {
+        "series_tvdb": 99,
+        "episode_tvdb": 101,
+        "genres": ["Delete"],
+        "show_rating_key": 5,
+        "complete": True,
+    }
+    commit_history_batch(
+        path,
+        [{"rating_key": 101, "viewed_at": 1000, **metadata}],
+    )
+
+    state = commit_history_batch(
+        path,
+        [{"rating_key": 101, "viewed_at": 2000}],
+    )
+    assert state["pending"]["101"] == {"rating_key": 101, "viewed_at": 2000}
+
+
 def test_duplicate_events_keep_latest_viewed_at(tmp_path):
     path = tmp_path / "history.json"
 
