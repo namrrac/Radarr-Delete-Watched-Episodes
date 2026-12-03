@@ -383,9 +383,9 @@ def discover_plex(env, days, sonarr_tags=None):
                 f"Plex series {series_id}, episode {episode_id} retained: inside retention."
             )
             continue
-        if "Keep" in genres or "keep" in tags:
+        if "keep" in tags:
             eligible.exclusions.append(
-                f"Series {series_id}, episode {episode_id} retained: Keep policy."
+                f"Series {series_id}, episode {episode_id} retained: Sonarr Keep tag."
             )
             continue
         if (
