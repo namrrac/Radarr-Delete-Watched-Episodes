@@ -298,7 +298,8 @@ def _reconcile_keyless_sonarr(state_path, client):
                 series_index.setdefault(title_key, {})[series_id] = series
 
     episode_cache = {}
-    resolutions = []    for history_key, event in unresolved.items():
+    resolutions = []
+    for history_key, event in unresolved.items():
         matches = list(
             series_index.get(_normalized_series_title(event.get("series_title")), {}).values()
         )
@@ -946,7 +947,8 @@ def sonarr_match(client, tvdb_id):
         return None
     match = matches[0]
     if positive_id(match.get("tvdbId")) != tvdb_id:
-        raise CleanupError("Sonarr returned a different series TVDB identifier.")    return positive_id(match.get("id"))
+        raise CleanupError("Sonarr returned a different series TVDB identifier.")
+    return positive_id(match.get("id"))
 
 
 def deletion_limit(cli_value, env, name, default):
