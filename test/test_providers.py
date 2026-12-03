@@ -9,10 +9,14 @@ import pytest
 import requests
 
 import delete_watched_episodes as runner
-from cleanup_plan import attach_file_metadata, execute_plans, plan_series
+from cleanup_plan import attach_file_metadata, execute_plans, plan_series, positive_id
 from sonarr_client import create_sonarr_client
 
 NOW = datetime(2026, 1, 3, 12, tzinfo=timezone.utc)
+
+
+def positive_id_for_test(value):
+    return positive_id(value)
 
 
 @pytest.fixture(autouse=True)
@@ -36,17 +40,38 @@ def plex_client(monkeypatch):
     episodes = [Episode(server, item, initpath=item.get("key")) for item in root[1:]]
     for episode in episodes:
         monkeypatch.setattr(episode, "show", lambda: show)
-    server.library.section.return_value.search.return_value = episodes
+    library = server.library.section.return_value
+    library.key = 2
+
+    def history(**kwargs):
+        assert kwargs["librarySectionID"] == 2
+        return [
+            Mock(
+                ratingKey=positive_id_for_test(episode.ratingKey),
+                viewedAt=int(episode._data.attrib["lastViewedAt"]),
+            )
+            for episode in episodes
+        ]
+
+    def fetch_item(rating_key):
+        return next(
+            episode for episode in episodes
+            if int(episode.ratingKey) == int(rating_key)
+        )
+
+    server.history.side_effect = history
+    server.fetchItem.side_effect = fetch_item
     factory = Mock(return_value=server)
     monkeypatch.setattr("plexapi.server.PlexServer", factory)
     return server, episodes, show, factory
 
 
-def test_plex_xml_fixture_and_scoped_search(env, plex_client):
+def test_plex_xml_fixture_uses_scoped_history(env, plex_client):
     server, _, _, factory = plex_client
     assert runner.discover_plex(env, 2) == {99: {101, 102}}
     factory.assert_called_once_with("https://plex.invalid", "fixture-token", timeout=30)
-    server.library.section.return_value.search.assert_called_once_with(libtype="episode")
+    server.history.assert_called_once_with(librarySectionID=2)
+    server.library.section.return_value.search.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -120,22 +145,29 @@ def test_plex_default_delete_still_respects_sonarr_keep(env, plex_client):
     ) == {}
 
 
-def test_plex_duplicate_episode_mapping_is_retained(env, plex_client):
+def test_plex_history_deduplicates_repeated_rating_keys(env, plex_client):
     server, episodes, _, _ = plex_client
-    server.library.section.return_value.search.return_value += [episodes[0]]
-    assert runner.discover_plex(env, 2) == {99: {102}}
+    server.history.side_effect = lambda **kwargs: [
+        Mock(ratingKey=1, viewedAt=int(episodes[0]._data.attrib["lastViewedAt"])),
+        Mock(ratingKey=1, viewedAt=int(episodes[0]._data.attrib["lastViewedAt"])),
+        Mock(ratingKey=2, viewedAt=int(episodes[1]._data.attrib["lastViewedAt"])),
+    ]
+    assert runner.discover_plex(env, 2) == {99: {101, 102}}
 
 
-def test_plex_duplicate_series_mapping_is_retained(env, plex_client, monkeypatch):
+def test_plex_history_does_not_scan_for_unwatched_duplicate_series(
+    env, plex_client, monkeypatch
+):
     from plexapi.video import Show
 
-    _, episodes, show, _ = plex_client
+    server, episodes, show, _ = plex_client
     duplicate_data = deepcopy(show._data)
     duplicate_data.set("ratingKey", "6")
     duplicate = Show(show._server, duplicate_data, initpath=duplicate_data.get("key"))
     duplicate._initpath = duplicate._details_key
     monkeypatch.setattr(episodes[1], "show", lambda: duplicate)
-    assert not runner.discover_plex(env, 2)
+    assert runner.discover_plex(env, 2) == {99: {101, 102}}
+    server.library.section.return_value.search.assert_not_called()
 
 
 def test_plex_ambiguous_guid_is_retained(env, plex_client):
