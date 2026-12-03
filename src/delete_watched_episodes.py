@@ -495,6 +495,14 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
 
     eligible = Eligibility()
     eligible.history_state_path = state_path
+    eligible.history_summary = {
+        "keyless_unresolved": len(state["keyless"]["unresolved"]),
+        "keyless_no_file": sum(
+            1 for item in state["keyless"]["resolved"].values()
+            if item.get("status") == "no_file"
+        ),
+        "keyless_pending": len(state["keyless"]["pending"]),
+    }
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     state_updates = []
 
@@ -593,6 +601,41 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
 
     if state_updates:
         commit_history_batch(state_path, state_updates)
+
+    for event in state["keyless"]["unresolved"].values():
+        reason = event.get("reason", "awaiting Sonarr reconciliation")
+        eligible.exclusions.append(
+            f"Plex history retained: {event.get('series_title', 'Unknown series')} - "
+            f"{event.get('episode_title', 'Unknown episode')}: {reason}."
+        )
+
+    for identity, record in sorted(
+        state["keyless"]["pending"].items(),
+        key=lambda pair: (pair[1]["viewed_at"], pair[0]),
+    ):
+        series_id = record["series_tvdb"]
+        episode_id = record["episode_tvdb"]
+        tags = (sonarr_tags or {}).get(series_id, set())
+        if datetime.fromtimestamp(record["viewed_at"], timezone.utc) >= cutoff:
+            eligible.exclusions.append(
+                f"Sonarr series {series_id}, episode {episode_id} retained: inside retention."
+            )
+            continue
+        if "keep" in tags:
+            eligible.exclusions.append(
+                f"Sonarr series {series_id}, episode {episode_id} retained: Sonarr Keep tag."
+            )
+            continue
+        if delete_default == "false" and "delete" not in tags:
+            eligible.exclusions.append(
+                f"Sonarr series {series_id}, episode {episode_id} retained: Delete tag required for keyless Plex history."
+            )
+            continue
+        eligible.setdefault(series_id, set()).add(episode_id)
+        eligible.history_records.setdefault((series_id, episode_id), []).append(
+            {"keyless_key": identity, "viewed_at": record["viewed_at"]}
+        )
+
     return eligible
 
 
