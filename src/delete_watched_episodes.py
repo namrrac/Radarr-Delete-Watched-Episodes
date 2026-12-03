@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 from uuid import UUID
@@ -297,8 +298,7 @@ def _reconcile_keyless_sonarr(state_path, client):
                 series_index.setdefault(title_key, {})[series_id] = series
 
     episode_cache = {}
-    resolutions = []
-    for history_key, event in unresolved.items():
+    resolutions = []    for history_key, event in unresolved.items():
         matches = list(
             series_index.get(_normalized_series_title(event.get("series_title")), {}).values()
         )
@@ -379,8 +379,9 @@ def _reconcile_keyless_sonarr(state_path, client):
     return reconcile_keyless_history(state_path, resolutions) if resolutions else state
 
 
-def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
+def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=None):
     """Discover watched episodes from Plex history, without scanning the library."""
+    total_started = time.perf_counter()
     watch_policy(env, "plex")
     delete_default = env.get("DEFAULT_DELETE", "false").lower()
     if delete_default not in {"true", "false"}:
@@ -396,6 +397,7 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
 
     from plexapi.server import PlexServer
 
+    plex_started = time.perf_counter()
     plex = PlexServer(url, token, timeout=30)
     library = plex.library.section(env.get("PLEX_LIBRARY", "TV Shows"))
     section_id = positive_id(
@@ -413,6 +415,13 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
         )
 
     history_items = plex.history(**history_args)
+    if logger is not None:
+        logger.info(
+            "Plex connection, library lookup and history request: %.2fs (%d history events).",
+            time.perf_counter() - plex_started,
+            len(history_items),
+        )
+    parse_started = time.perf_counter()
     history_events = {}
     keyless_events = {}
     for item in history_items:
@@ -451,6 +460,14 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
             "episode_number": optional_number(attributes.get("index")),
         }
 
+    if logger is not None:
+        logger.info(
+            "Plex history parsing: %.2fs (%d rating-key events, %d keyless events).",
+            time.perf_counter() - parse_started,
+            len(history_events),
+            len(keyless_events),
+        )
+    metadata_started = time.perf_counter()
     batch = []
     fetched_metadata = set()
     for rating_key, event_time in sorted(history_events.items()):
@@ -497,6 +514,14 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
             )
             fetched_metadata.add(rating_key)
 
+    if logger is not None:
+        logger.info(
+            "Plex metadata hydration and state commit: %.2fs (%d metadata fetches, %d state updates).",
+            time.perf_counter() - metadata_started,
+            len(fetched_metadata),
+            len(batch),
+        )
+    reconcile_started = time.perf_counter()
     if batch or keyless_events:
         commit_history_batch(
             state_path, batch, keyless_events=keyless_events.values()
@@ -506,6 +531,13 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
     else:
         state = load_state(state_path)
 
+    if logger is not None:
+        logger.info(
+            "Keyless Sonarr reconciliation: %.2fs (%d unresolved events after reconciliation).",
+            time.perf_counter() - reconcile_started,
+            len(state["keyless"]["unresolved"]),
+        )
+    eligibility_started = time.perf_counter()
     eligible = Eligibility()
     eligible.history_state_path = state_path
     eligible.history_summary = {
@@ -597,8 +629,7 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
             delete_default == "false"
             and "Delete" not in current_genres
             and "delete" not in tags
-        ):
-            eligible.exclusions.append(
+        ):            eligible.exclusions.append(
                 f"Series {series_id}, episode {episode_id} retained: authorization policy."
             )
             continue
@@ -647,6 +678,15 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
             {"keyless_key": identity, "viewed_at": record["viewed_at"]}
         )
 
+    if logger is not None:
+        logger.info(
+            "Plex eligibility evaluation: %.2fs (%d eligible series, %d eligible episodes, %d exclusions).",
+            time.perf_counter() - eligibility_started,
+            len(eligible),
+            sum(len(items) for items in eligible.values()),
+            len(eligible.exclusions),
+        )
+        logger.info("Total Plex discovery: %.2fs.", time.perf_counter() - total_started)
     return eligible
 
 
@@ -872,17 +912,26 @@ def discover_jellyfin(env, days, *, sonarr_client=None):
     return combined
 
 
-def discover_eligible(env, *, sonarr_client=None):
+def discover_eligible(env, *, sonarr_client=None, logger=None):
     days = retention_days(env)
     service = env.get("MEDIA_SERVICE", "plex").lower()
     if service == "plex":
         if sonarr_client is None:
             raise CleanupError("Sonarr client is required for Plex discovery.")
+        tags_started = time.perf_counter()
+        sonarr_tags = sonarr_series_tags(sonarr_client)
+        if logger is not None:
+            logger.info(
+                "Sonarr tag and series lookup: %.2fs (%d series records).",
+                time.perf_counter() - tags_started,
+                len(sonarr_tags),
+            )
         return discover_plex(
             env,
             days,
-            sonarr_tags=sonarr_series_tags(sonarr_client),
+            sonarr_tags=sonarr_tags,
             sonarr_client=sonarr_client,
+            logger=logger,
         )
     if service == "jellyfin":
         return discover_jellyfin(env, days, sonarr_client=sonarr_client)
@@ -897,8 +946,7 @@ def sonarr_match(client, tvdb_id):
         return None
     match = matches[0]
     if positive_id(match.get("tvdbId")) != tvdb_id:
-        raise CleanupError("Sonarr returned a different series TVDB identifier.")
-    return positive_id(match.get("id"))
+        raise CleanupError("Sonarr returned a different series TVDB identifier.")    return positive_id(match.get("id"))
 
 
 def deletion_limit(cli_value, env, name, default):
@@ -953,6 +1001,7 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
         env = dict(env)
         logger, log_handler = configure_logging(env)
         logger.info("Cleanup %s started.", mode)
+        run_started = time.perf_counter()
         if not args.json:
             print(f"[INFO] Cleanup {mode} started.")
         max_files = deletion_limit(args.max_files, env, "MAX_FILES", 10)
@@ -964,9 +1013,13 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
         if discover is None:
 
             def discover(env):
-                return discover_eligible(env, sonarr_client=client)
+                return discover_eligible(env, sonarr_client=client, logger=logger)
 
+        discovery_started = time.perf_counter()
         eligible = discover(env)
+        if logger is not None:
+            logger.info("Discovery phase total: %.2fs.", time.perf_counter() - discovery_started)
+        planning_started = time.perf_counter()
         plans, exclusions, series_tvdb = [], list(getattr(eligible, "exclusions", [])), {}
         for tvdb_id, episode_ids in sorted(eligible.items()):
             tvdb_id = positive_id(tvdb_id)
@@ -984,6 +1037,14 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
             plans.extend(selected)
             exclusions.extend(reasons + file_reasons)
 
+        if logger is not None:
+            logger.info(
+                "Cleanup planning: %.2fs (%d planned files, %d exclusions).",
+                time.perf_counter() - planning_started,
+                len(plans),
+                len(exclusions),
+            )
+
         def revalidate(plan):
             fresh = discover(env)
             tvdb_id = series_tvdb[plan.series_id]
@@ -992,6 +1053,7 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
                 and sonarr_match(client, tvdb_id) == plan.series_id
             )
 
+        execution_started = time.perf_counter()
         results = execute_plans(
             client,
             plans,
@@ -1025,6 +1087,13 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
                                 event["viewed_at"],
                                 completed_at,
                             )
+        if logger is not None:
+            logger.info(
+                "Plan execution: %.2fs (%d result records).",
+                time.perf_counter() - execution_started,
+                len(results),
+            )
+            logger.info("Total run time: %.2fs.", time.perf_counter() - run_started)
         report_result(
             {
                 "mode": mode,
