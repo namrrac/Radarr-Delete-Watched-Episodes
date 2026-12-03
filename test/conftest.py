@@ -27,6 +27,7 @@ def env(tmp_path):
         "WATCH_POLICY": "selected-user",
         "PLEX_URL": "https://plex.invalid",
         "PLEX_TOKEN": "fixture-token",
+        "PLEX_HISTORY_STATE_FILE": str(tmp_path / "plex-history-state.json"),
         "JELLYFIN_URL": "https://jellyfin.invalid",
         "JELLYFIN_TOKEN": "fixture-token",
         "JELLYFIN_USER_ID": "a" * 32,
