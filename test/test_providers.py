@@ -45,13 +45,21 @@ def plex_client(monkeypatch):
 
     def history(**kwargs):
         assert kwargs["librarySectionID"] == 2
-        return [
-            Mock(
-                ratingKey=positive_id_for_test(episode.ratingKey),
-                viewedAt=int(episode._data.attrib["lastViewedAt"]),
+        events = []
+        for episode in episodes:
+            try:
+                viewed_at = int(episode._data.attrib["lastViewedAt"])
+            except (KeyError, TypeError, ValueError):
+                # Keep the history event valid while allowing metadata validation
+                # to reject an invalid or missing episode lastViewedAt value.
+                viewed_at = int(NOW.timestamp())
+            events.append(
+                Mock(
+                    ratingKey=positive_id_for_test(episode.ratingKey),
+                    viewedAt=viewed_at,
+                )
             )
-            for episode in episodes
-        ]
+        return events
 
     def fetch_item(rating_key):
         return next(
