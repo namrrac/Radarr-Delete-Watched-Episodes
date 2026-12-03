@@ -253,9 +253,14 @@ def commit_history_batch(path, events, *, keyless_events=()):
             pending.update(metadata)
 
     for history_key, viewed_at, event in keyless_batch:
-        if history_key in state["keyless"]["resolved"]:
+        keyless = state["keyless"]
+        if (
+            history_key in keyless["resolved"]
+            or any(item.get("history_key") == history_key for item in keyless["pending"].values())
+            or any(item.get("history_key") == history_key for item in keyless["completed"].values())
+        ):
             continue
-        existing = state["keyless"]["unresolved"].get(history_key)
+        existing = keyless["unresolved"].get(history_key)
         if existing is None or viewed_at >= existing["viewed_at"]:
             state["keyless"]["unresolved"][history_key] = event
 
@@ -346,7 +351,13 @@ def complete_keyless_pending(path, series_tvdb, episode_tvdb, viewed_at, complet
         "episode_tvdb": episode_tvdb,
         "viewed_at": viewed_at,
         "completed_at": completed_at,
+        "history_key": pending.get("history_key"),
     }
+    history_key = pending.get("history_key")
+    if history_key:
+        state["keyless"]["resolved"][history_key] = {
+            "viewed_at": viewed_at, "status": "deleted"
+        }
     _atomic_write(path, state)
     return True
 
