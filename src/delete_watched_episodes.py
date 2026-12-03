@@ -461,7 +461,11 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
             continue
 
         pending = state["pending"].get(key)
-        has_cached_metadata = pending and "series_tvdb" in pending
+        has_cached_metadata = (
+            pending
+            and "series_tvdb" in pending
+            and pending.get("complete") is True
+        )
         if pending and event_time <= pending["viewed_at"] and has_cached_metadata:
             continue
 
@@ -477,7 +481,10 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None):
     # TVDB identity and genres are cached, later runs need not refetch every item.
     for key, record in state["pending"].items():
         rating_key = positive_id(key)
-        if "series_tvdb" in record or rating_key in fetched_metadata:
+        if (
+            ("series_tvdb" in record and record.get("complete") is True)
+            or rating_key in fetched_metadata
+        ):
             continue
         episode, last_viewed, metadata = _plex_history_metadata(plex, rating_key)
         if metadata:
