@@ -96,11 +96,20 @@ def test_plex_retention_uses_episode_timestamp(env, plex_client, age, qualifies)
 @pytest.mark.parametrize(
     "attribute,value", [("viewCount", "0"), ("viewOffset", "1000"), ("lastViewedAt", "bad")]
 )
-def test_plex_missing_or_incomplete_watch_state_is_retained(env, plex_client, attribute, value):
+def test_plex_history_is_authoritative_over_view_count_and_offset(
+    env, plex_client, attribute, value
+):
     _, episodes, _, _ = plex_client
     episodes[0]._data.set(attribute, value)
     episodes[0]._loadData(episodes[0]._data)
-    assert 101 not in runner.discover_plex(env, 2).get(99, set())
+    eligible = runner.discover_plex(env, 2)
+    if attribute == "lastViewedAt":
+        # The fixture history method uses NOW when lastViewedAt is invalid,
+        # so this event is still within the retention period.
+        assert 101 not in eligible.get(99, set())
+    else:
+        # Plex returned a history event. Do not impose a second completion test.
+        assert 101 in eligible.get(99, set())
 
 
 def test_plex_keep_genre_wins_even_with_delete(env, plex_client):
@@ -789,3 +798,143 @@ def test_jellyfin_sdk_user_page_contract(monkeypatch, jellyfin_data):
     params = transport.call_args.kwargs["params"]
     assert params["EnableUserData"] == "true" and params["StartIndex"] == "0"
     assert transport.call_args.kwargs["url"] == f"https://jellyfin.invalid/Users/{'a' * 32}/Items"
+
+
+
+def _keyless_plex_event(history_key, *, title="Fixture Show", season="1", number="1",
+                        episode_title="Plex Episode", viewed_at=None):
+    event = Mock(ratingKey=None, viewedAt=viewed_at or int((NOW - timedelta(days=3)).timestamp()))
+    event._data = type("PlexHistoryData", (), {
+        "attrib": {
+            "historyKey": history_key,
+            "librarySectionID": "2",
+            "type": "episode",
+            "grandparentTitle": title,
+            "title": episode_title,
+            "parentIndex": season,
+            "index": number,
+        }
+    })()
+    return event
+
+
+def _keyless_sonarr(series_title="Fixture Show", *, alternate_titles=None, has_file=True):
+    client = Mock()
+    client.get_series.return_value = [{
+        "id": 5,
+        "tvdbId": 99,
+        "title": series_title,
+        "alternateTitles": alternate_titles or [],
+        "tags": [],
+    }]
+    client.get_episode.return_value = [{
+        "id": 1,
+        "seriesId": 5,
+        "tvdbId": 101,
+        "seasonNumber": 1,
+        "episodeNumber": 1,
+        "title": "Sonarr Episode",
+        "hasFile": has_file,
+        "episodeFileId": 10 if has_file else 0,
+    }]
+    return client
+
+
+def test_keyless_plex_history_matches_sonarr_by_season_episode_not_episode_title(
+    env, plex_client
+):
+    server, _, _, _ = plex_client
+    server.history.side_effect = lambda **kwargs: [
+        _keyless_plex_event(
+            "/status/sessions/history/9001",
+            episode_title="Plex's Different Episode Title",
+        )
+    ]
+    sonarr = _keyless_sonarr()
+    eligible = runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    )
+    assert eligible == {99: {101}}
+    assert sonarr.get_episode.call_args.kwargs == {"id_": 5, "series": True}
+    state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
+    assert state["keyless"]["pending"]["99:101"]["episode_title"] == (
+        "Plex's Different Episode Title"
+    )
+
+
+def test_keyless_plex_history_matches_sonarr_alternate_series_title(
+    env, plex_client
+):
+    server, _, _, _ = plex_client
+    server.history.side_effect = lambda **kwargs: [
+        _keyless_plex_event("/status/sessions/history/9002")
+    ]
+    sonarr = _keyless_sonarr(
+        "Canonical Fixture Name",
+        alternate_titles=[{"title": "Fixture Show"}],
+    )
+    eligible = runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    )
+    assert eligible == {99: {101}}
+
+
+def test_keyless_plex_history_without_sonarr_file_is_recorded_as_already_removed(
+    env, plex_client
+):
+    server, _, _, _ = plex_client
+    server.history.side_effect = lambda **kwargs: [
+        _keyless_plex_event("/status/sessions/history/9003")
+    ]
+    sonarr = _keyless_sonarr(has_file=False)
+    eligible = runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    )
+    assert not eligible
+    state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
+    assert state["keyless"]["resolved"]["/status/sessions/history/9003"]["status"] == "no_file"
+    assert state["keyless"]["pending"] == {}
+
+
+def test_keyless_plex_history_without_episode_number_remains_unresolved(
+    env, plex_client
+):
+    server, _, _, _ = plex_client
+    server.history.side_effect = lambda **kwargs: [
+        _keyless_plex_event(
+            "/status/sessions/history/9004", number=None
+        )
+    ]
+    sonarr = _keyless_sonarr()
+    eligible = runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    )
+    assert not eligible
+    state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
+    assert "/status/sessions/history/9004" in state["keyless"]["unresolved"]
+    assert "missing or invalid" in state["keyless"]["unresolved"][
+        "/status/sessions/history/9004"
+    ]["reason"]
+
+
+def test_keyless_plex_history_without_sonarr_series_is_persisted_for_retry(
+    env, plex_client
+):
+    server, _, _, _ = plex_client
+    server.history.side_effect = lambda **kwargs: [
+        _keyless_plex_event("/status/sessions/history/9005")
+    ]
+    sonarr = _keyless_sonarr()
+    sonarr.get_series.return_value = []
+    assert not runner.discover_plex(env, 2, sonarr_client=sonarr)
+    state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
+    assert "/status/sessions/history/9005" in state["keyless"]["unresolved"]
+
+    sonarr.get_series.return_value = [{
+        "id": 5, "tvdbId": 99, "title": "Fixture Show",
+        "alternateTitles": [], "tags": [],
+    }]
+    eligible = runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    )
+    assert eligible == {99: {101}}
