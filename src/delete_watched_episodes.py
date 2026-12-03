@@ -311,7 +311,7 @@ def discover_plex(env, days, sonarr_tags=None):
         )
 
     batch = []
-    fetched_metadata = {}
+    fetched_metadata = set()
     for rating_key, event_time in sorted(history_events.items()):
         key = str(rating_key)
         completed = state["completed"].get(key)
@@ -330,7 +330,7 @@ def discover_plex(env, days, sonarr_tags=None):
         if metadata:
             event.update(metadata)
         batch.append(event)
-        fetched_metadata[rating_key] = (episode, metadata)
+        fetched_metadata.add(rating_key)
 
     # Upgrade pending records written by the original state format. Once their
     # TVDB identity and genres are cached, later runs need not refetch every item.
@@ -347,7 +347,7 @@ def discover_plex(env, days, sonarr_tags=None):
                     **metadata,
                 }
             )
-            fetched_metadata[rating_key] = (episode, metadata)
+            fetched_metadata.add(rating_key)
 
     if batch:
         commit_history_batch(state_path, batch)
@@ -401,7 +401,7 @@ def discover_plex(env, days, sonarr_tags=None):
         # Refresh only records that are actually deletion candidates. This
         # catches active/in-progress playback and a newer lastViewedAt without
         # refetching every unauthorized pending history item on every run.
-        episode, last_viewed, current_metadata = _plex_history_metadata(
+        _episode, last_viewed, current_metadata = _plex_history_metadata(
             plex, rating_key
         )
         if last_viewed is not None and last_viewed > record["viewed_at"]:
