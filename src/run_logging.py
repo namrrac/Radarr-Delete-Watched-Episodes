@@ -66,7 +66,20 @@ def report_events(report):
     if report.get("status") == "stopped":
         yield logging.ERROR, f"Cleanup stopped: {report['reason']}"
         return
-    for reason in dict.fromkeys(report.get("exclusions", [])):
+    exclusions = report.get("exclusions", [])
+    authorization_count = sum(
+        reason.endswith("retained: authorization policy.")
+        for reason in exclusions
+    )
+    if authorization_count:
+        yield (
+            logging.INFO,
+            f"{authorization_count} episode(s) retained by authorization policy; "
+            "individual routine exclusions are summarized.",
+        )
+    for reason in dict.fromkeys(exclusions):
+        if reason.endswith("retained: authorization policy."):
+            continue
         if not reason.endswith(ROUTINE_RETENTION_REASONS):
             yield logging.WARNING, reason
 
