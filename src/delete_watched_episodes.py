@@ -630,7 +630,8 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
             delete_default == "false"
             and "Delete" not in current_genres
             and "delete" not in tags
-        ):            eligible.exclusions.append(
+        ):
+            eligible.exclusions.append(
                 f"Series {series_id}, episode {episode_id} retained: authorization policy."
             )
             continue
