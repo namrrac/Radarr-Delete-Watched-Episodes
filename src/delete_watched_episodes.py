@@ -1049,11 +1049,28 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
             )
 
         def revalidate(plan):
-            fresh = discover(env)
-            tvdb_id = series_tvdb[plan.series_id]
+            try:
+                fresh = discover(env)
+            except Exception as error:
+                raise CleanupError(
+                    "Fresh media eligibility discovery failed.",
+                    phase="eligibility_discovery",
+                    exception_type=type(error).__name__,
+                ) from None
+
+            try:
+                tvdb_id = series_tvdb[plan.series_id]
+                matched_series_id = sonarr_match(client, tvdb_id)
+            except Exception as error:
+                raise CleanupError(
+                    "Sonarr series mapping revalidation failed.",
+                    phase="sonarr_series_mapping",
+                    exception_type=type(error).__name__,
+                ) from None
+
             return (
                 all(tvdb in fresh.get(tvdb_id, set()) for _, tvdb in plan.episodes)
-                and sonarr_match(client, tvdb_id) == plan.series_id
+                and matched_series_id == plan.series_id
             )
 
         execution_started = time.perf_counter()
