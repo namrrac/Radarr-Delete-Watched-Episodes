@@ -186,6 +186,47 @@ def test_changed_watch_state_after_unmonitor_blocks_delete(client, sonarr_data):
     client.del_episode_file.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "when,expected_phase",
+    [
+        ("before_unmonitor", "revalidation_eligibility"),
+        ("before_delete", "revalidation_before_delete_eligibility"),
+    ],
+)
+def test_revalidation_failure_reports_safe_phase_and_exception_type(
+    client, sonarr_data, when, expected_phase
+):
+    plans = plans_for(client, sonarr_data)
+    failure = TimeoutError("sensitive token and URL")
+    revalidate = Mock(
+        side_effect=[True, failure] if when == "before_delete" else failure
+    )
+
+    results = execute_plans(client, plans, apply=True, revalidate=revalidate)
+    report = results[0]
+
+    assert report["status"] == ("unconfirmed" if when == "before_delete" else "blocked")
+    assert report["phase"] == expected_phase
+    assert report["exception_type"] == "TimeoutError"
+    assert "sensitive token" not in json.dumps(report)
+    assert "https://" not in json.dumps(report)
+    client.del_episode_file.assert_not_called()
+
+
+def test_sonarr_revalidation_lookup_reports_which_read_failed(client, sonarr_data):
+    plans = plans_for(client, sonarr_data)
+    client.get_episode.side_effect = RuntimeError("private response details")
+
+    report = apply(client, plans)[0]
+
+    assert report["status"] == "blocked"
+    assert report["phase"] == "revalidation_sonarr_episode_list"
+    assert report["exception_type"] == "RuntimeError"
+    assert "private response details" not in json.dumps(report)
+    client.upd_episode.assert_not_called()
+    client.del_episode_file.assert_not_called()
+
+
 def test_partial_failure_stops_remaining_operations(client, sonarr_data):
     plan = plans_for(client, sonarr_data)[0]
     plans = [plan, replace(plan, file_id=11)]
