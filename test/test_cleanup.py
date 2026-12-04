@@ -205,7 +205,9 @@ def test_revalidation_failure_reports_safe_phase_and_exception_type(
     results = execute_plans(client, plans, apply=True, revalidate=revalidate)
     report = results[0]
 
-    assert report["status"] == ("unconfirmed" if when == "before_delete" else "blocked")
+    assert report["status"] == (
+        "unconfirmed" if when == "before_delete" else "blocked"
+    )
     assert report["phase"] == expected_phase
     assert report["exception_type"] == "TimeoutError"
     assert "sensitive token" not in json.dumps(report)
