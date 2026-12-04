@@ -191,18 +191,30 @@ def execute_plans(
             "Sonarr episode-list lookup",
             lambda: client.get_episode(id_=plan.series_id, series=True),
         )
-        rechecked, _ = plan_series(plan.series_id, fresh, [tvdb for _, tvdb in plan.episodes])
+        rechecked, _ = call(
+            "sonarr_episode_membership",
+            "Sonarr episode membership validation",
+            lambda: plan_series(
+                plan.series_id, fresh, [tvdb for _, tvdb in plan.episodes]
+            ),
+        )
         if replace(plan, identity=None) not in rechecked:
             raise CleanupError(
                 "Sonarr file membership or identifiers changed.",
                 phase=f"{prefix}_sonarr_episode_membership",
             )
-        identity = call(
+        file_data = call(
             "sonarr_file_metadata",
             "Sonarr episode-file lookup",
             lambda: client.get_episode_file(plan.file_id),
         )
-        identity = file_identity(identity, file_id=plan.file_id, series_id=plan.series_id)
+        identity = call(
+            "sonarr_file_fingerprint",
+            "Sonarr file fingerprint validation",
+            lambda: file_identity(
+                file_data, file_id=plan.file_id, series_id=plan.series_id
+            ),
+        )
         if identity != plan.identity:
             raise CleanupError(
                 "Sonarr file fingerprint changed.",
