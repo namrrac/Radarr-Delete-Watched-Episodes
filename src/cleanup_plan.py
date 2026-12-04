@@ -181,7 +181,10 @@ def execute_plans(
                     exception_type=type(error).__name__,
                 ) from None
 
-        if call("eligibility", "Media eligibility revalidation", lambda: revalidate(plan)) is not True:
+        if (
+            call("eligibility", "Media eligibility revalidation", lambda: revalidate(plan))
+            is not True
+        ):
             raise CleanupError(
                 "Media eligibility or Sonarr series mapping changed.",
                 phase=f"{prefix}_eligibility",
