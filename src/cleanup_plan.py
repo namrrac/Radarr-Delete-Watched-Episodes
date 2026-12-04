@@ -9,6 +9,11 @@ from pathlib import PurePosixPath, PureWindowsPath
 class CleanupError(ValueError):
     """A locally generated, credential-free reason safe for user reports."""
 
+    def __init__(self, message, *, phase=None, exception_type=None):
+        super().__init__(message)
+        self.phase = phase
+        self.exception_type = exception_type
+
 
 @dataclass(frozen=True)
 class FileIdentity:
@@ -159,24 +164,56 @@ def execute_plans(
     ):
         raise CleanupError("The plan exceeds a deletion limit. No changes were made.")
 
-    def check(plan):
-        if revalidate(plan) is not True:
-            raise CleanupError("Media eligibility or Sonarr series mapping changed.")
-        fresh = client.get_episode(id_=plan.series_id, series=True)
+    def check(plan, prefix):
+        def call(step, label, callback):
+            try:
+                return callback()
+            except CleanupError as error:
+                if error.phase:
+                    error.phase = f"{prefix}_{error.phase}"
+                else:
+                    error.phase = f"{prefix}_{step}"
+                raise
+            except Exception as error:
+                raise CleanupError(
+                    f"{label} failed.",
+                    phase=f"{prefix}_{step}",
+                    exception_type=type(error).__name__,
+                ) from None
+
+        if call("eligibility", "Media eligibility revalidation", lambda: revalidate(plan)) is not True:
+            raise CleanupError(
+                "Media eligibility or Sonarr series mapping changed.",
+                phase=f"{prefix}_eligibility",
+            )
+        fresh = call(
+            "sonarr_episode_list",
+            "Sonarr episode-list lookup",
+            lambda: client.get_episode(id_=plan.series_id, series=True),
+        )
         rechecked, _ = plan_series(plan.series_id, fresh, [tvdb for _, tvdb in plan.episodes])
         if replace(plan, identity=None) not in rechecked:
-            raise CleanupError("Sonarr file membership or identifiers changed.")
-        identity = file_identity(
-            client.get_episode_file(plan.file_id), file_id=plan.file_id, series_id=plan.series_id
+            raise CleanupError(
+                "Sonarr file membership or identifiers changed.",
+                phase=f"{prefix}_sonarr_episode_membership",
+            )
+        identity = call(
+            "sonarr_file_metadata",
+            "Sonarr episode-file lookup",
+            lambda: client.get_episode_file(plan.file_id),
         )
+        identity = file_identity(identity, file_id=plan.file_id, series_id=plan.series_id)
         if identity != plan.identity:
-            raise CleanupError("Sonarr file fingerprint changed.")
+            raise CleanupError(
+                "Sonarr file fingerprint changed.",
+                phase=f"{prefix}_sonarr_file_fingerprint",
+            )
 
     results = []
     for plan in plans:
         changed, attempted, phase = 0, False, "revalidation"
         try:
-            check(plan)
+            check(plan, "revalidation")
             for episode_id, _ in plan.episodes:
                 phase, attempted = "unmonitor", True
                 # The PUT may succeed remotely even if PyArr cannot parse its
@@ -197,7 +234,7 @@ def execute_plans(
                 changed += 1
             # Unmonitor calls may take time; check again immediately before deletion.
             phase = "revalidation_before_delete"
-            check(plan)
+            check(plan, "revalidation_before_delete")
             phase = "delete"
             client.del_episode_file(plan.file_id)
             results.append(operation_report(plan, "deleted", unmonitor_calls_confirmed=changed))
@@ -209,6 +246,13 @@ def execute_plans(
                 if isinstance(error, CleanupError)
                 else "An API call failed or returned invalid data."
             )
+            phase = getattr(error, "phase", None) or phase
+            details = {}
+            exception_type = getattr(error, "exception_type", None)
+            if exception_type is None and not isinstance(error, CleanupError):
+                exception_type = type(error).__name__
+            if exception_type:
+                details["exception_type"] = exception_type
             results.append(
                 operation_report(
                     plan,
@@ -216,6 +260,7 @@ def execute_plans(
                     phase=phase,
                     unmonitor_calls_confirmed=changed,
                     reason=f"{reason} Inspect remote state before another apply run.",
+                    **details,
                 )
             )
             break
