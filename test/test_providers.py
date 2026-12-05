@@ -196,6 +196,34 @@ def test_plex_sonarr_delete_tag_authorizes_cached_pending_history(
     assert server.library.section.return_value.search.call_count == 0
 
 
+
+def test_plex_genre_refresh_authorizes_cached_history_without_episode_refetch(
+    env, plex_client
+):
+    server, _, show, _ = plex_client
+    delete_genre = show.genres[0]
+    show.genres = []
+    assert runner.discover_plex(env, 2) == {}
+    first_fetches = server.fetchItem.call_count
+
+    show.genres = [delete_genre]
+    assert runner.discover_plex(env, 2) == {99: {101, 102}}
+    assert server.fetchItem.call_count == first_fetches + 1
+
+
+def test_plex_genre_refresh_keep_overrides_cached_delete_authorization(
+    env, plex_client
+):
+    server, _, show, _ = plex_client
+    assert runner.discover_plex(env, 2) == {99: {101, 102}}
+    keep_genre = type(show.genres[0])(
+        show._server, ET.fromstring('<Genre tag="Keep" />'), parent=show
+    )
+    show.genres.append(keep_genre)
+
+    assert runner.discover_plex(env, 2) == {}
+
+
 def test_plex_rewatch_resets_pending_grace_period(env, plex_client):
     server, episodes, _, _ = plex_client
     assert runner.discover_plex(env, 2) == {99: {101, 102}}
