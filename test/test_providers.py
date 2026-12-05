@@ -859,19 +859,22 @@ def _missing_guid_sonarr(*, series_matches=None, episode_matches=None):
     return client
 
 
-def _remove_plex_episode_guid(episode):
+def _remove_plex_episode_guid(episode, monkeypatch):
     for guid in list(episode._data.findall("Guid")):
         episode._data.remove(guid)
     episode._data.set("parentIndex", "1")
     episode._data.set("index", "1")
     episode._loadData(episode._data)
+    # PlexAPI lazily reloads a missing GUID attribute. Pin an empty instance
+    # value so this fixture remains local and does not hit Mock.query.
+    monkeypatch.setattr(episode, "guids", [])
 
 
 def test_plex_missing_episode_guid_resolves_by_series_tvdb_and_episode_number(
-    env, plex_client
+    env, plex_client, monkeypatch
 ):
     server, episodes, _, _ = plex_client
-    _remove_plex_episode_guid(episodes[0])
+    _remove_plex_episode_guid(episodes[0], monkeypatch)
     sonarr = _missing_guid_sonarr()
 
     eligible = runner.discover_plex(
@@ -904,7 +907,7 @@ def test_plex_missing_episode_guid_resolves_by_series_tvdb_and_episode_number(
     ],
 )
 def test_plex_missing_episode_guid_refuses_ambiguous_or_conflicting_sonarr_matches(
-    env, plex_client, series_matches, episode_matches
+    env, plex_client, monkeypatch, series_matches, episode_matches
 ):
     _, episodes, _, _ = plex_client
     _remove_plex_episode_guid(episodes[0])
