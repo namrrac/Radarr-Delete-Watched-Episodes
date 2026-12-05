@@ -311,8 +311,16 @@ def _plex_history_metadata(plex, rating_key, sonarr_client=None, sonarr_cache=No
 
     show = episode.show()
     series_id = _tvdb(getattr(show, "guids", []))
-    episode_id = _tvdb(getattr(episode, "guids", []))
-    if series_id and episode_id is None and sonarr_client is not None:
+    episode_guids = getattr(episode, "guids", []) or []
+    episode_tvdb_guids = [
+        guid for guid in episode_guids
+        if isinstance(getattr(guid, "id", None), str)
+        and guid.id.startswith("tvdb://")
+    ]
+    episode_id = _tvdb(episode_guids)
+    # Fall back only when the episode has no TVDB GUID at all. Conflicting or
+    # malformed TVDB GUIDs remain excluded rather than being overridden.
+    if series_id and not episode_tvdb_guids and sonarr_client is not None:
         episode_id = _sonarr_episode_tvdb(
             sonarr_client,
             series_id,
