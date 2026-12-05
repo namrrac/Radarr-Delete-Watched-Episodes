@@ -35,6 +35,7 @@ def plex_client(monkeypatch):
 
     root = ET.parse(Path(__file__).parent / "fixtures" / "plex.xml").getroot()
     server = Mock()
+    server.extra_shows = []
     show = Show(server, root[0], initpath=root[0].get("key"))
     show._initpath = show._details_key
     episodes = [Episode(server, item, initpath=item.get("key")) for item in root[1:]]
@@ -62,10 +63,15 @@ def plex_client(monkeypatch):
         return events
 
     def fetch_item(rating_key):
-        return next(
-            episode for episode in episodes
-            if int(episode.ratingKey) == int(rating_key)
-        )
+        rating_key = int(rating_key)
+        for episode in episodes:
+            if int(episode.ratingKey) == rating_key:
+                return episode
+        shows = [show, *getattr(server, "extra_shows", [])]
+        for item in shows:
+            if int(item.ratingKey) == rating_key:
+                return item
+        raise KeyError(rating_key)
 
     server.history.side_effect = history
     server.fetchItem.side_effect = fetch_item
@@ -172,10 +178,11 @@ def test_plex_pending_history_metadata_is_cached_between_previews(
     first_fetches = server.fetchItem.call_count
     state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
     assert all("series_tvdb" in item for item in state["pending"].values())
-    assert first_fetches == 2
+    assert first_fetches == 3
 
     assert runner.discover_plex(env, 2) == {}
-    assert server.fetchItem.call_count == first_fetches
+    # Episode identity is cached; only the show-level genres are refreshed.
+    assert server.fetchItem.call_count == first_fetches + 1
 
 
 def test_plex_sonarr_delete_tag_authorizes_cached_pending_history(
@@ -188,6 +195,33 @@ def test_plex_sonarr_delete_tag_authorizes_cached_pending_history(
     eligible = runner.discover_plex(env, 2, sonarr_tags={99: {"delete"}})
     assert eligible == {99: {101, 102}}
     assert server.library.section.return_value.search.call_count == 0
+
+
+def test_plex_genre_refresh_authorizes_cached_history_without_episode_refetch(
+    env, plex_client
+):
+    server, _, show, _ = plex_client
+    delete_genre = show.genres[0]
+    show.genres = []
+    assert runner.discover_plex(env, 2) == {}
+    first_fetches = server.fetchItem.call_count
+
+    show.genres = [delete_genre]
+    assert runner.discover_plex(env, 2) == {99: {101, 102}}
+    assert server.fetchItem.call_count == first_fetches + 1
+
+
+def test_plex_genre_refresh_keep_overrides_cached_delete_authorization(
+    env, plex_client
+):
+    server, _, show, _ = plex_client
+    assert runner.discover_plex(env, 2) == {99: {101, 102}}
+    keep_genre = type(show.genres[0])(
+        show._server, ET.fromstring('<Genre tag="Keep" />'), parent=show
+    )
+    show.genres.append(keep_genre)
+
+    assert runner.discover_plex(env, 2) == {}
 
 
 def test_plex_rewatch_resets_pending_grace_period(env, plex_client):
@@ -234,6 +268,7 @@ def test_plex_history_does_not_scan_for_unwatched_duplicate_series(
     duplicate_data.set("ratingKey", "6")
     duplicate = Show(show._server, duplicate_data, initpath=duplicate_data.get("key"))
     duplicate._initpath = duplicate._details_key
+    server.extra_shows = [duplicate]
     monkeypatch.setattr(episodes[1], "show", lambda: duplicate)
     assert runner.discover_plex(env, 2) == {99: {101, 102}}
     server.library.section.return_value.search.assert_not_called()
@@ -244,7 +279,11 @@ def test_plex_ambiguous_guid_is_retained(env, plex_client):
     episodes[0].guids.append(
         type(episodes[0].guids[0])(episodes[0]._server, ET.fromstring('<Guid id="tvdb://999" />'))
     )
-    assert runner.discover_plex(env, 2) == {99: {102}}
+    sonarr = _missing_guid_sonarr()
+    assert runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    ) == {99: {102}}
+    sonarr.get_series.assert_not_called()
 
 
 def test_sonarr_series_tags_maps_delete_and_keep_case_insensitively():
@@ -799,6 +838,94 @@ def test_jellyfin_sdk_user_page_contract(monkeypatch, jellyfin_data):
     assert params["EnableUserData"] == "true" and params["StartIndex"] == "0"
     assert transport.call_args.kwargs["url"] == f"https://jellyfin.invalid/Users/{'a' * 32}/Items"
 
+
+
+def _missing_guid_sonarr(*, series_matches=None, episode_matches=None):
+    client = Mock()
+    client.get_series.return_value = (
+        [{"id": 5, "tvdbId": 99}] if series_matches is None else series_matches
+    )
+    client.get_episode.return_value = (
+        [{
+            "id": 1,
+            "seriesId": 5,
+            "tvdbId": 101,
+            "seasonNumber": 1,
+            "episodeNumber": 1,
+            "hasFile": True,
+            "episodeFileId": 10,
+        }] if episode_matches is None else episode_matches
+    )
+    return client
+
+
+def _remove_plex_episode_guid(episode):
+    for guid in list(episode._data.findall("Guid")):
+        episode._data.remove(guid)
+    episode._data.set("parentIndex", "1")
+    episode._data.set("index", "1")
+    episode._loadData(episode._data)
+    # PlexAPI lazily reloads a missing GUID attribute. Disable that reload
+    # for this fixture so getattr(..., default) sees the attribute as absent.
+    episode._reload = lambda *args, **kwargs: None
+
+
+def test_plex_missing_episode_guid_resolves_by_series_tvdb_and_episode_number(
+    env, plex_client
+):
+    server, episodes, _, _ = plex_client
+    _remove_plex_episode_guid(episodes[0])
+    sonarr = _missing_guid_sonarr()
+
+    eligible = runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    )
+
+    assert eligible == {99: {101, 102}}
+    sonarr.get_series.assert_called_once_with(id_=99, tvdb=True)
+    sonarr.get_episode.assert_called_once_with(id_=5, series=True)
+    state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
+    assert state["pending"]["1"]["series_tvdb"] == 99
+    assert state["pending"]["1"]["episode_tvdb"] == 101
+
+
+@pytest.mark.parametrize(
+    "series_matches,episode_matches",
+    [
+        ([{"id": 5, "tvdbId": 99}, {"id": 6, "tvdbId": 99}], None),
+        (None, [
+            {
+                "id": 1, "seriesId": 5, "tvdbId": 101,
+                "seasonNumber": 1, "episodeNumber": 1,
+            },
+            {
+                "id": 2, "seriesId": 5, "tvdbId": 999,
+                "seasonNumber": 1, "episodeNumber": 1,
+            },
+        ]),
+        ([{"id": 5, "tvdbId": 100}], None),
+    ],
+)
+def test_plex_missing_episode_guid_refuses_ambiguous_or_conflicting_sonarr_matches(
+    env, plex_client, series_matches, episode_matches
+):
+    _, episodes, _, _ = plex_client
+    _remove_plex_episode_guid(episodes[0])
+    sonarr = _missing_guid_sonarr(
+        series_matches=series_matches, episode_matches=episode_matches
+    )
+
+    eligible = runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    )
+
+    assert eligible == {99: {102}}
+    assert any(
+        "Plex episode 1 retained: missing or ambiguous TVDB identifiers." in reason
+        for reason in eligible.exclusions
+    )
+    if series_matches is not None and len(series_matches) != 1:
+        sonarr.get_episode.assert_not_called()
 
 
 def _keyless_plex_event(history_key, *, title="Fixture Show", season="1", number="1",
