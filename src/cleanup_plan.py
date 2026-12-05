@@ -253,7 +253,7 @@ def execute_plans(
                 ):
                     raise CleanupError("Sonarr did not confirm unmonitoring.")
                 changed += 1
-            # Unmonitor calls may take time; check again immediately before deletion.
+            # Revalidating workflows repeat the read-only check after unmonitoring.
             if revalidate is not False:
                 phase = "revalidation_before_delete"
                 check(plan, "revalidation_before_delete")
