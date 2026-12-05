@@ -197,7 +197,6 @@ def test_plex_sonarr_delete_tag_authorizes_cached_pending_history(
     assert server.library.section.return_value.search.call_count == 0
 
 
-
 def test_plex_genre_refresh_authorizes_cached_history_without_episode_refetch(
     env, plex_client
 ):
