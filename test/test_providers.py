@@ -279,7 +279,11 @@ def test_plex_ambiguous_guid_is_retained(env, plex_client):
     episodes[0].guids.append(
         type(episodes[0].guids[0])(episodes[0]._server, ET.fromstring('<Guid id="tvdb://999" />'))
     )
-    assert runner.discover_plex(env, 2) == {99: {102}}
+    sonarr = _missing_guid_sonarr()
+    assert runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    ) == {99: {102}}
+    sonarr.get_series.assert_not_called()
 
 
 def test_sonarr_series_tags_maps_delete_and_keep_case_insensitively():
