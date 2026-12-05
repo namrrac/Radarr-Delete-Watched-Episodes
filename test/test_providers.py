@@ -865,9 +865,9 @@ def _remove_plex_episode_guid(episode):
     episode._data.set("parentIndex", "1")
     episode._data.set("index", "1")
     episode._loadData(episode._data)
-    # PlexAPI lazily reloads a missing GUID attribute. Pin an empty instance
-    # value so this fixture remains local and does not hit Mock.query.
-    episode.__dict__["guids"] = []
+    # PlexAPI lazily reloads a missing GUID attribute. Disable that reload
+    # for this fixture so getattr(..., default) sees the attribute as absent.
+    episode._reload = lambda *args, **kwargs: None
 
 
 def test_plex_missing_episode_guid_resolves_by_series_tvdb_and_episode_number(
