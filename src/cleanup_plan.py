@@ -139,10 +139,11 @@ def execute_plans(
     client, plans, *, apply=False, max_files=10, max_bytes=10_000_000_000,
     revalidate=None, on_deleted=None
 ):
-    """Check limits globally; stop on changed eligibility, metadata or any failed call.
+    """Execute one prebuilt queue, optionally revalidating each file.
 
-    Revalidation is mandatory for apply. It is read-only and must refresh media
-    eligibility and Sonarr series mapping. There is no cross-provider transaction.
+    Revalidation is available for providers/workflows that need it. Passing
+    False deliberately uses the queue snapshot without per-file rediscovery or
+    Sonarr metadata reads. There is no cross-provider transaction.
     A zero limit disables only that cap.
     """
     for name, limit in (("max_files", max_files), ("max_bytes", max_bytes)):
@@ -158,8 +159,11 @@ def execute_plans(
             )
             for p in plans
         ]
-    if revalidate is None or any(p.identity is None for p in plans):
-        raise CleanupError("Apply requires file fingerprints and fresh provider revalidation.")
+    if (
+        (revalidate is None or (revalidate is not False and not callable(revalidate)))
+        or any(p.identity is None for p in plans)
+    ):
+        raise CleanupError("Apply requires file fingerprints and an explicit revalidation policy.")
     if (max_files > 0 and len(plans) > max_files) or (
         max_bytes > 0 and sum(p.identity.size for p in plans) > max_bytes
     ):
@@ -229,7 +233,8 @@ def execute_plans(
     for plan in plans:
         changed, attempted, phase = 0, False, "revalidation"
         try:
-            check(plan, "revalidation")
+            if revalidate is not False:
+                check(plan, "revalidation")
             for episode_id, _ in plan.episodes:
                 phase, attempted = "unmonitor", True
                 # The PUT may succeed remotely even if PyArr cannot parse its
@@ -249,8 +254,9 @@ def execute_plans(
                     raise CleanupError("Sonarr did not confirm unmonitoring.")
                 changed += 1
             # Unmonitor calls may take time; check again immediately before deletion.
-            phase = "revalidation_before_delete"
-            check(plan, "revalidation_before_delete")
+            if revalidate is not False:
+                phase = "revalidation_before_delete"
+                check(plan, "revalidation_before_delete")
             phase = "delete"
             client.del_episode_file(plan.file_id)
             results.append(operation_report(plan, "deleted", unmonitor_calls_confirmed=changed))
