@@ -1102,6 +1102,20 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
                             completed_at,
                         )
 
+        # Plex plans are built from one complete discovery snapshot. Plex
+        # history has a 2-7 day retention window, so repeating discovery and
+        # Sonarr membership reads for every file adds cost without useful value.
+        # Jellyfin retains its existing per-file revalidation workflow.
+        provider_revalidation = (
+            revalidate
+            if env.get("MEDIA_SERVICE", "plex").lower() == "jellyfin"
+            else False
+        )
+        if logger is not None and args.apply and provider_revalidation is False:
+            logger.info(
+                "Executing the Plex queue snapshot without per-file rediscovery or metadata revalidation."
+            )
+
         execution_started = time.perf_counter()
         results = execute_plans(
             client,
@@ -1109,7 +1123,7 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
             apply=args.apply,
             max_files=max_files,
             max_bytes=max_bytes,
-            revalidate=revalidate,
+            revalidate=provider_revalidation,
             on_deleted=record_deleted_history if args.apply else None,
         )
         if logger is not None:
