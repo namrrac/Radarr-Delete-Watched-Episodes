@@ -754,18 +754,6 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
                 f"Plex series {series_id}, episode {episode_id} retained: unwatched or in progress."
             )
             continue
-        if datetime.fromtimestamp(record["viewed_at"], timezone.utc) >= cutoff:
-            show_title, episode_title = _plex_retention_names(
-                plex, record, retention_title_cache
-            )
-            if show_title and episode_title:
-                identity = f"Plex series {show_title}, {episode_title}"
-            else:
-                identity = f"Plex series {series_id}, episode {episode_id}"
-            eligible.exclusions.append(
-                f"{identity} retained: inside retention."
-            )
-            continue
         if "keep" in tags:
             eligible.exclusions.append(
                 f"Series {series_id}, episode {episode_id} retained: Sonarr Keep tag."
@@ -804,6 +792,21 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
         ):
             eligible.exclusions.append(
                 f"Plex series {series_id}, episode {episode_id} retained: authorization policy."
+            )
+            continue
+
+        # Only authorized shows need retention evaluation. This keeps
+        # ordinary, non-targeted shows out of the retention warning stream.
+        if datetime.fromtimestamp(record["viewed_at"], timezone.utc) >= cutoff:
+            show_title, episode_title = _plex_retention_names(
+                plex, record, retention_title_cache
+            )
+            if show_title and episode_title:
+                identity = f"Plex series {show_title}, {episode_title}"
+            else:
+                identity = f"Plex series {series_id}, episode {episode_id}"
+            eligible.exclusions.append(
+                f"{identity} retained: inside retention."
             )
             continue
 
