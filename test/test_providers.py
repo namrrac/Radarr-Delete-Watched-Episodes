@@ -935,7 +935,7 @@ def test_plex_missing_episode_guid_refuses_ambiguous_or_conflicting_sonarr_match
 
     assert eligible == {99: {102}}
     assert any(
-        "Plex episode 1 retained: missing or ambiguous TVDB identifiers." in reason
+        "Plex series Fixture Show, Episode One retained: missing or ambiguous TVDB identifiers." in reason
         for reason in eligible.exclusions
     )
     if series_matches is not None and len(series_matches) != 1:
