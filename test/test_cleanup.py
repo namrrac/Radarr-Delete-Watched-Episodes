@@ -182,7 +182,7 @@ def test_changed_watch_state_after_unmonitor_blocks_delete(client, sonarr_data):
     results = execute_plans(client, plans, apply=True, revalidate=revalidate)
     assert results[0]["status"] == "unconfirmed"
     assert results[0]["unmonitor_calls_confirmed"] == 2
-    assert results[0]["phase"] == "revalidation_before_delete"
+    assert results[0]["phase"] == "revalidation_before_delete_eligibility"
     client.del_episode_file.assert_not_called()
 
 
