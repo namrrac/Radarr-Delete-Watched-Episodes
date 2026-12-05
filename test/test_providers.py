@@ -62,10 +62,15 @@ def plex_client(monkeypatch):
         return events
 
     def fetch_item(rating_key):
-        return next(
-            episode for episode in episodes
-            if int(episode.ratingKey) == int(rating_key)
-        )
+        rating_key = int(rating_key)
+        for episode in episodes:
+            if int(episode.ratingKey) == rating_key:
+                return episode
+        shows = [show, *getattr(server, "extra_shows", [])]
+        for item in shows:
+            if int(item.ratingKey) == rating_key:
+                return item
+        raise KeyError(rating_key)
 
     server.history.side_effect = history
     server.fetchItem.side_effect = fetch_item
@@ -172,10 +177,11 @@ def test_plex_pending_history_metadata_is_cached_between_previews(
     first_fetches = server.fetchItem.call_count
     state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
     assert all("series_tvdb" in item for item in state["pending"].values())
-    assert first_fetches == 2
+    assert first_fetches == 3
 
     assert runner.discover_plex(env, 2) == {}
-    assert server.fetchItem.call_count == first_fetches
+    # Episode identity is cached; only the show-level genres are refreshed.
+    assert server.fetchItem.call_count == first_fetches + 1
 
 
 def test_plex_sonarr_delete_tag_authorizes_cached_pending_history(
@@ -234,6 +240,7 @@ def test_plex_history_does_not_scan_for_unwatched_duplicate_series(
     duplicate_data.set("ratingKey", "6")
     duplicate = Show(show._server, duplicate_data, initpath=duplicate_data.get("key"))
     duplicate._initpath = duplicate._details_key
+    server.extra_shows = [duplicate]
     monkeypatch.setattr(episodes[1], "show", lambda: duplicate)
     assert runner.discover_plex(env, 2) == {99: {101, 102}}
     server.library.section.return_value.search.assert_not_called()
