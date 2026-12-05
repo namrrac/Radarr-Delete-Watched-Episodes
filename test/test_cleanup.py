@@ -229,6 +229,47 @@ def test_sonarr_revalidation_lookup_reports_which_read_failed(client, sonarr_dat
     client.del_episode_file.assert_not_called()
 
 
+def test_deleted_callback_runs_before_next_plan_revalidation(client, sonarr_data):
+    plans = plans_for(client, sonarr_data)
+    events = []
+    revalidate = Mock(side_effect=lambda plan: events.append(("revalidate", plan.file_id)) or True)
+    on_deleted = Mock(side_effect=lambda plan: events.append(("deleted", plan.file_id)))
+
+    results = execute_plans(
+        client,
+        [plans[0], replace(plans[0], file_id=11)],
+        apply=True,
+        revalidate=revalidate,
+        on_deleted=on_deleted,
+    )
+
+    assert [item["status"] for item in results] == ["deleted", "deleted"]
+    assert events == [
+        ("revalidate", 10),
+        ("deleted", 10),
+        ("revalidate", 11),
+        ("deleted", 11),
+    ]
+
+
+def test_history_state_callback_failure_stops_after_confirmed_deletion(client, sonarr_data):
+    plans = plans_for(client, sonarr_data)
+    on_deleted = Mock(side_effect=OSError("private state path"))
+
+    results = execute_plans(
+        client,
+        [plans[0], replace(plans[0], file_id=11)],
+        apply=True,
+        revalidate=lambda plan: True,
+        on_deleted=on_deleted,
+    )
+
+    assert [item["status"] for item in results] == ["deleted", "not_attempted"]
+    assert results[0]["history_state_error"] == "OSError"
+    assert client.del_episode_file.call_count == 1
+    assert on_deleted.call_count == 1
+
+
 def test_partial_failure_stops_remaining_operations(client, sonarr_data):
     plan = plans_for(client, sonarr_data)[0]
     plans = [plan, replace(plan, file_id=11)]
