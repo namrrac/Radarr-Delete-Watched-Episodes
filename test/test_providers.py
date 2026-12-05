@@ -35,6 +35,7 @@ def plex_client(monkeypatch):
 
     root = ET.parse(Path(__file__).parent / "fixtures" / "plex.xml").getroot()
     server = Mock()
+    server.extra_shows = []
     show = Show(server, root[0], initpath=root[0].get("key"))
     show._initpath = show._details_key
     episodes = [Episode(server, item, initpath=item.get("key")) for item in root[1:]]
