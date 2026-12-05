@@ -836,6 +836,90 @@ def test_jellyfin_sdk_user_page_contract(monkeypatch, jellyfin_data):
 
 
 
+def _missing_guid_sonarr(*, series_matches=None, episode_matches=None):
+    client = Mock()
+    client.get_series.return_value = (
+        [{"id": 5, "tvdbId": 99}] if series_matches is None else series_matches
+    )
+    client.get_episode.return_value = (
+        [{
+            "id": 1,
+            "seriesId": 5,
+            "tvdbId": 101,
+            "seasonNumber": 1,
+            "episodeNumber": 1,
+            "hasFile": True,
+            "episodeFileId": 10,
+        }] if episode_matches is None else episode_matches
+    )
+    return client
+
+
+def _remove_plex_episode_guid(episode):
+    episode.guids.clear()
+    episode._data.set("parentIndex", "1")
+    episode._data.set("index", "1")
+    episode._loadData(episode._data)
+
+
+def test_plex_missing_episode_guid_resolves_by_series_tvdb_and_episode_number(
+    env, plex_client
+):
+    server, episodes, _, _ = plex_client
+    _remove_plex_episode_guid(episodes[0])
+    sonarr = _missing_guid_sonarr()
+
+    eligible = runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    )
+
+    assert eligible == {99: {101, 102}}
+    sonarr.get_series.assert_called_once_with(id_=99, tvdb=True)
+    sonarr.get_episode.assert_called_once_with(id_=5, series=True)
+    state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
+    assert state["pending"]["1"]["series_tvdb"] == 99
+    assert state["pending"]["1"]["episode_tvdb"] == 101
+
+
+@pytest.mark.parametrize(
+    "series_matches,episode_matches",
+    [
+        ([{"id": 5, "tvdbId": 99}, {"id": 6, "tvdbId": 99}], None),
+        (None, [
+            {
+                "id": 1, "seriesId": 5, "tvdbId": 101,
+                "seasonNumber": 1, "episodeNumber": 1,
+            },
+            {
+                "id": 2, "seriesId": 5, "tvdbId": 999,
+                "seasonNumber": 1, "episodeNumber": 1,
+            },
+        ]),
+        ([{"id": 5, "tvdbId": 100}], None),
+    ],
+)
+def test_plex_missing_episode_guid_refuses_ambiguous_or_conflicting_sonarr_matches(
+    env, plex_client, series_matches, episode_matches
+):
+    _, episodes, _, _ = plex_client
+    _remove_plex_episode_guid(episodes[0])
+    sonarr = _missing_guid_sonarr(
+        series_matches=series_matches, episode_matches=episode_matches
+    )
+
+    eligible = runner.discover_plex(
+        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    )
+
+    assert eligible == {99: {102}}
+    assert any(
+        "Plex episode 1 retained: missing or ambiguous TVDB identifiers." in reason
+        for reason in eligible.exclusions
+    )
+    if series_matches is not None and len(series_matches) != 1:
+        sonarr.get_episode.assert_not_called()
+
+
 def _keyless_plex_event(history_key, *, title="Fixture Show", season="1", number="1",
                         episode_title="Plex Episode", viewed_at=None):
     event = Mock(ratingKey=None, viewedAt=viewed_at or int((NOW - timedelta(days=3)).timestamp()))
