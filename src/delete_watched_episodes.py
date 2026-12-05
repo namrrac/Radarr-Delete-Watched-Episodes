@@ -1077,6 +1077,31 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
                 and matched_series_id == plan.series_id
             )
 
+        def record_deleted_history(plan):
+            if not getattr(eligible, "history_state_path", None):
+                return
+            completed_at = int(datetime.now(timezone.utc).timestamp())
+            tvdb_id = series_tvdb[plan.series_id]
+            for _, episode_tvdb in plan.episodes:
+                for event in eligible.history_records.get(
+                    (tvdb_id, episode_tvdb), []
+                ):
+                    if "keyless_key" in event:
+                        complete_keyless_pending(
+                            eligible.history_state_path,
+                            tvdb_id,
+                            episode_tvdb,
+                            event["viewed_at"],
+                            completed_at,
+                        )
+                    else:
+                        complete_pending(
+                            eligible.history_state_path,
+                            event["rating_key"],
+                            event["viewed_at"],
+                            completed_at,
+                        )
+
         execution_started = time.perf_counter()
         results = execute_plans(
             client,
@@ -1085,32 +1110,8 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
             max_files=max_files,
             max_bytes=max_bytes,
             revalidate=revalidate,
+            on_deleted=record_deleted_history if args.apply else None,
         )
-        if args.apply and getattr(eligible, "history_state_path", None):
-            completed_at = int(datetime.now(timezone.utc).timestamp())
-            for result in results:
-                if result.get("status") != "deleted":
-                    continue
-                tvdb_id = series_tvdb.get(result["series_id"])
-                for _, episode_tvdb in result["episodes"]:
-                    for event in eligible.history_records.get(
-                        (tvdb_id, episode_tvdb), []
-                    ):
-                        if "keyless_key" in event:
-                            complete_keyless_pending(
-                                eligible.history_state_path,
-                                tvdb_id,
-                                episode_tvdb,
-                                event["viewed_at"],
-                                completed_at,
-                            )
-                        else:
-                            complete_pending(
-                                eligible.history_state_path,
-                                event["rating_key"],
-                                event["viewed_at"],
-                                completed_at,
-                            )
         if logger is not None:
             logger.info(
                 "Plan execution: %.2fs (%d result records).",
@@ -1131,7 +1132,11 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
         )
         return (
             1
-            if any(r["status"] in {"blocked", "unconfirmed", "not_attempted"} for r in results)
+            if any(
+                r["status"] in {"blocked", "unconfirmed", "not_attempted"}
+                or "history_state_error" in r
+                for r in results
+            )
             else 0
         )
     except CleanupError as error:
