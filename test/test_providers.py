@@ -856,7 +856,8 @@ def _missing_guid_sonarr(*, series_matches=None, episode_matches=None):
 
 
 def _remove_plex_episode_guid(episode):
-    episode.guids.clear()
+    for guid in list(episode._data.findall("Guid")):
+        episode._data.remove(guid)
     episode._data.set("parentIndex", "1")
     episode._data.set("index", "1")
     episode._loadData(episode._data)
