@@ -352,6 +352,35 @@ def _plex_history_metadata(plex, rating_key, sonarr_client=None, sonarr_cache=No
     return episode, last_viewed, metadata
 
 
+def _plex_retention_names(plex, record, cache):
+    """Best-effort Plex titles for readable retention warnings."""
+    rating_key = record.get("rating_key")
+    show_rating_key = record.get("show_rating_key")
+    try:
+        rating_key = positive_id(rating_key)
+        show_rating_key = positive_id(show_rating_key)
+    except CleanupError:
+        return None, None
+
+    if rating_key not in cache["episodes"]:
+        try:
+            episode = plex.fetchItem(rating_key)
+            title = getattr(episode, "title", None)
+            cache["episodes"][rating_key] = title.strip() if isinstance(title, str) and title.strip() else None
+        except Exception:
+            cache["episodes"][rating_key] = None
+
+    if show_rating_key not in cache["shows"]:
+        try:
+            show = plex.fetchItem(show_rating_key)
+            title = getattr(show, "title", None)
+            cache["shows"][show_rating_key] = title.strip() if isinstance(title, str) and title.strip() else None
+        except Exception:
+            cache["shows"][show_rating_key] = None
+
+    return cache["shows"][show_rating_key], cache["episodes"][rating_key]
+
+
 def _plex_show_metadata(plex, rating_key):
     """Refresh show-level identity and genres once per series, not per episode."""
     show = plex.fetchItem(rating_key)
@@ -664,6 +693,7 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
     }
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     show_metadata_cache = {}
+    retention_title_cache = {"shows": {}, "episodes": {}}
 
     for key, record in sorted(
         state["pending"].items(), key=lambda pair: (pair[1]["viewed_at"], pair[0])
@@ -685,8 +715,15 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
             )
             continue
         if datetime.fromtimestamp(record["viewed_at"], timezone.utc) >= cutoff:
+            show_title, episode_title = _plex_retention_names(
+                plex, record, retention_title_cache
+            )
+            if show_title and episode_title:
+                identity = f"Plex series {show_title}, {episode_title}"
+            else:
+                identity = f"Plex series {series_id}, episode {episode_id}"
             eligible.exclusions.append(
-                f"Plex series {series_id}, episode {episode_id} retained: inside retention."
+                f"{identity} retained: inside retention."
             )
             continue
         if "keep" in tags:
