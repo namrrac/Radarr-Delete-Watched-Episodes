@@ -223,7 +223,73 @@ def _plex_history_timestamp(value):
     return positive_id(value)
 
 
-def _plex_history_metadata(plex, rating_key):
+def _sonarr_episode_tvdb(client, series_tvdb, season_number, episode_number, cache):
+    """Resolve a missing Plex episode GUID through one unique Sonarr series/episode."""
+    try:
+        if isinstance(season_number, bool) or isinstance(episode_number, bool):
+            raise ValueError()
+        season = int(season_number)
+        number = int(episode_number)
+        if season < 0 or number <= 0:
+            raise ValueError()
+    except (TypeError, ValueError):
+        return None
+
+    identity = (series_tvdb, season, number)
+    if identity in cache["resolved"]:
+        return cache["resolved"][identity]
+
+    if series_tvdb not in cache["series"]:
+        matches = client.get_series(id_=series_tvdb, tvdb=True)
+        if not isinstance(matches, list):
+            raise CleanupError("Sonarr TVDB series lookup must return a list.")
+        if len(matches) != 1:
+            cache["series"][series_tvdb] = None
+        else:
+            series = matches[0]
+            try:
+                if positive_id(series.get("tvdbId")) != series_tvdb:
+                    raise ValueError()
+                cache["series"][series_tvdb] = positive_id(series.get("id"))
+            except (AttributeError, TypeError, ValueError):
+                cache["series"][series_tvdb] = None
+
+    sonarr_series_id = cache["series"][series_tvdb]
+    if sonarr_series_id is None:
+        cache["resolved"][identity] = None
+        return None
+
+    if sonarr_series_id not in cache["episodes"]:
+        episodes = client.get_episode(id_=sonarr_series_id, series=True)
+        if not isinstance(episodes, list):
+            raise CleanupError("Sonarr episode lookup must return a list.")
+        cache["episodes"][sonarr_series_id] = episodes
+
+    matches = [
+        item for item in cache["episodes"][sonarr_series_id]
+        if isinstance(item, dict)
+        and not isinstance(item.get("seasonNumber"), bool)
+        and not isinstance(item.get("episodeNumber"), bool)
+        and item.get("seasonNumber") == season
+        and item.get("episodeNumber") == number
+    ]
+    if len(matches) != 1:
+        cache["resolved"][identity] = None
+        return None
+
+    episode = matches[0]
+    try:
+        if episode.get("seriesId") not in (None, sonarr_series_id):
+            raise ValueError()
+        episode_tvdb = positive_id(episode.get("tvdbId"))
+    except (AttributeError, TypeError, ValueError):
+        episode_tvdb = None
+
+    cache["resolved"][identity] = episode_tvdb
+    return episode_tvdb
+
+
+def _plex_history_metadata(plex, rating_key, sonarr_client=None, sonarr_cache=None):
     """Fetch and validate one episode only when a history event is new or uncached."""
     episode = plex.fetchItem(rating_key)
     if (
@@ -245,7 +311,25 @@ def _plex_history_metadata(plex, rating_key):
 
     show = episode.show()
     series_id = _tvdb(getattr(show, "guids", []))
-    episode_id = _tvdb(getattr(episode, "guids", []))
+    episode_guids = getattr(episode, "guids", []) or []
+    episode_tvdb_guids = [
+        guid for guid in episode_guids
+        if isinstance(getattr(guid, "id", None), str)
+        and guid.id.startswith("tvdb://")
+    ]
+    episode_id = _tvdb(episode_guids)
+    # Fall back only when the episode has no TVDB GUID at all. Conflicting or
+    # malformed TVDB GUIDs remain excluded rather than being overridden.
+    if series_id and not episode_tvdb_guids and sonarr_client is not None:
+        episode_id = _sonarr_episode_tvdb(
+            sonarr_client,
+            series_id,
+            getattr(episode, "seasonNumber", None),
+            getattr(episode, "episodeNumber", None),
+            sonarr_cache if sonarr_cache is not None else {
+                "series": {}, "episodes": {}, "resolved": {}
+            },
+        )
     genres = sorted(
         {
             genre.tag
@@ -266,6 +350,25 @@ def _plex_history_metadata(plex, rating_key):
             "complete": True,
         }
     return episode, last_viewed, metadata
+
+
+def _plex_show_metadata(plex, rating_key):
+    """Refresh show-level identity and genres once per series, not per episode."""
+    show = plex.fetchItem(rating_key)
+    if (
+        getattr(show, "type", None) != "show"
+        or positive_id(getattr(show, "ratingKey", None)) != rating_key
+    ):
+        raise CleanupError(
+            f"Plex item {rating_key} did not resolve to the expected show."
+        )
+    series_id = _tvdb(getattr(show, "guids", []))
+    genres = {
+        genre.tag
+        for genre in (getattr(show, "genres", []) or [])
+        if isinstance(getattr(genre, "tag", None), str)
+    }
+    return series_id, genres
 
 
 def _normalized_series_title(value):
@@ -471,6 +574,7 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
     metadata_started = time.perf_counter()
     batch = []
     fetched_metadata = set()
+    sonarr_episode_cache = {"series": {}, "episodes": {}, "resolved": {}}
     for rating_key, event_time in sorted(history_events.items()):
         key = str(rating_key)
         completed = state["completed"].get(key)
@@ -483,11 +587,14 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
             pending
             and "series_tvdb" in pending
             and pending.get("complete") is True
+            and pending.get("show_rating_key") not in (None, "", 0, "0")
         )
         if pending and event_time <= pending["viewed_at"] and has_cached_metadata:
             continue
 
-        episode, last_viewed, metadata = _plex_history_metadata(plex, rating_key)
+        episode, last_viewed, metadata = _plex_history_metadata(
+            plex, rating_key, sonarr_client, sonarr_episode_cache
+        )
         effective_time = max(event_time, last_viewed or 0)
         event = {"rating_key": rating_key, "viewed_at": effective_time}
         if metadata:
@@ -500,11 +607,17 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
     for key, record in state["pending"].items():
         rating_key = positive_id(key)
         if (
-            ("series_tvdb" in record and record.get("complete") is True)
+            (
+                "series_tvdb" in record
+                and record.get("complete") is True
+                and record.get("show_rating_key") not in (None, "", 0, "0")
+            )
             or rating_key in fetched_metadata
         ):
             continue
-        episode, last_viewed, metadata = _plex_history_metadata(plex, rating_key)
+        episode, last_viewed, metadata = _plex_history_metadata(
+            plex, rating_key, sonarr_client, sonarr_episode_cache
+        )
         if metadata:
             batch.append(
                 {
@@ -550,7 +663,7 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
         "keyless_pending": len(state["keyless"]["pending"]),
     }
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    state_updates = []
+    show_metadata_cache = {}
 
     for key, record in sorted(
         state["pending"].items(), key=lambda pair: (pair[1]["viewed_at"], pair[0])
@@ -564,7 +677,6 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
 
         series_id = record["series_tvdb"]
         episode_id = record["episode_tvdb"]
-        genres = set(record["genres"])
         tags = (sonarr_tags or {}).get(series_id, set())
 
         if not record["complete"]:
@@ -582,45 +694,27 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
                 f"Series {series_id}, episode {episode_id} retained: Sonarr Keep tag."
             )
             continue
-        if (
-            delete_default == "false"
-            and "Delete" not in genres
-            and "delete" not in tags
-        ):
+
+        try:
+            show_rating_key = positive_id(record.get("show_rating_key"))
+        except CleanupError:
             eligible.exclusions.append(
-                f"Series {series_id}, episode {episode_id} retained: authorization policy."
+                f"Plex series {series_id}, episode {episode_id} retained: missing show metadata identity."
             )
             continue
 
-        # Refresh only records that are actually deletion candidates. This
-        # catches active/in-progress playback and a newer lastViewedAt without
-        # refetching every unauthorized pending history item on every run.
-        _episode, last_viewed, current_metadata = _plex_history_metadata(
-            plex, rating_key
-        )
-        if last_viewed is not None and last_viewed > record["viewed_at"]:
-            refreshed = {
-                "rating_key": rating_key,
-                "viewed_at": last_viewed,
-            }
-            if current_metadata:
-                refreshed.update(current_metadata)
-            state_updates.append(refreshed)
+        # Plex genres are show-level. Refresh each show once per discovery
+        # rather than refetching every eligible episode independently.
+        if show_rating_key not in show_metadata_cache:
+            show_metadata_cache[show_rating_key] = _plex_show_metadata(
+                plex, show_rating_key
+            )
+        current_series_id, current_genres = show_metadata_cache[show_rating_key]
+        if current_series_id != series_id:
             eligible.exclusions.append(
-                f"Plex series {series_id}, episode {episode_id} retained: watched again; retention restarted."
+                f"Plex series {series_id}, episode {episode_id} retained: current show identity changed or is ambiguous."
             )
             continue
-        if (
-            current_metadata is None
-            or current_metadata["series_tvdb"] != series_id
-            or current_metadata["episode_tvdb"] != episode_id
-            or not current_metadata["complete"]
-        ):
-            eligible.exclusions.append(
-                f"Plex series {series_id}, episode {episode_id} retained: current Plex watch metadata changed or is incomplete."
-            )
-            continue
-        current_genres = set(current_metadata["genres"])
         if "Keep" in current_genres:
             eligible.exclusions.append(
                 f"Series {series_id}, episode {episode_id} retained: Keep genre."
@@ -632,20 +726,14 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
             and "delete" not in tags
         ):
             eligible.exclusions.append(
-                f"Series {series_id}, episode {episode_id} retained: authorization policy."
+                f"Plex series {series_id}, episode {episode_id} retained: authorization policy."
             )
             continue
-        state_updates.append(
-            {"rating_key": rating_key, "viewed_at": record["viewed_at"], **current_metadata}
-        )
 
         eligible.setdefault(series_id, set()).add(episode_id)
         eligible.history_records.setdefault((series_id, episode_id), []).append(
             {"rating_key": rating_key, "viewed_at": record["viewed_at"]}
         )
-
-    if state_updates:
-        commit_history_batch(state_path, state_updates)
 
     if state["keyless"]["unresolved"]:
         eligible.exclusions.append(
@@ -682,8 +770,9 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
 
     if logger is not None:
         logger.info(
-            "Plex eligibility evaluation: %.2fs (%d eligible series, %d eligible episodes, %d exclusions).",
+            "Plex eligibility evaluation: %.2fs (%d show metadata refreshes, %d eligible series, %d eligible episodes, %d exclusions).",
             time.perf_counter() - eligibility_started,
+            len(show_metadata_cache),
             len(eligible),
             sum(len(items) for items in eligible.values()),
             len(eligible.exclusions),
@@ -1102,6 +1191,20 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
                             completed_at,
                         )
 
+        # Plex plans are built from one complete discovery snapshot. Plex
+        # history has a 2-7 day retention window, so repeating discovery and
+        # Sonarr membership reads for every file adds cost without useful value.
+        # Jellyfin retains its existing per-file revalidation workflow.
+        provider_revalidation = (
+            revalidate
+            if env.get("MEDIA_SERVICE", "plex").lower() == "jellyfin"
+            else False
+        )
+        if logger is not None and args.apply and provider_revalidation is False:
+            logger.info(
+                "Executing the Plex queue snapshot without per-file rediscovery or metadata revalidation."
+            )
+
         execution_started = time.perf_counter()
         results = execute_plans(
             client,
@@ -1109,7 +1212,7 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
             apply=args.apply,
             max_files=max_files,
             max_bytes=max_bytes,
-            revalidate=revalidate,
+            revalidate=provider_revalidation,
             on_deleted=record_deleted_history if args.apply else None,
         )
         if logger is not None:
