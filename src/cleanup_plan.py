@@ -9,7 +9,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 class CleanupError(ValueError):
     """A locally generated, credential-free reason safe for user reports."""
 
-    def __init__(self, message, *, phase=None, exception_type=None):
+    def __init__(self, message="Cleanup planning failed closed.", *, phase=None, exception_type=None):
         super().__init__(message)
         self.phase = phase
         self.exception_type = exception_type
