@@ -942,6 +942,20 @@ def test_plex_missing_episode_guid_refuses_ambiguous_or_conflicting_sonarr_match
         sonarr.get_episode.assert_not_called()
 
 
+def test_plex_missing_episode_guid_warning_uses_show_and_episode_titles(
+    env, plex_client
+):
+    _, episodes, _, _ = plex_client
+    _remove_plex_episode_guid(episodes[0])
+
+    eligible = runner.discover_plex(env, 2)
+
+    assert (
+        "Plex series Fixture Show, Episode One retained: "
+        "missing or ambiguous TVDB identifiers."
+    ) in eligible.exclusions
+
+
 def _keyless_plex_event(history_key, *, title="Fixture Show", season="1", number="1",
                         episode_title="Plex Episode", viewed_at=None):
     event = Mock(ratingKey=None, viewedAt=viewed_at or int((NOW - timedelta(days=3)).timestamp()))
