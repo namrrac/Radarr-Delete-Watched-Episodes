@@ -381,6 +381,39 @@ def _plex_retention_names(plex, record, cache):
     return cache["shows"][show_rating_key], cache["episodes"][rating_key]
 
 
+def _plex_episode_names(plex, rating_key, cache):
+    """Best-effort Plex show and episode titles for metadata exclusions."""
+    try:
+        rating_key = positive_id(rating_key)
+    except CleanupError:
+        return None, None
+
+    if rating_key not in cache["episodes"]:
+        try:
+            episode = plex.fetchItem(rating_key)
+            title = getattr(episode, "title", None)
+            cache["episodes"][rating_key] = (
+                title.strip() if isinstance(title, str) and title.strip() else None
+            )
+            show = episode.show()
+            show_rating_key = positive_id(getattr(show, "ratingKey", None))
+            if show_rating_key not in cache["shows"]:
+                show_title = getattr(show, "title", None)
+                cache["shows"][show_rating_key] = (
+                    show_title.strip()
+                    if isinstance(show_title, str) and show_title.strip()
+                    else None
+                )
+            cache["episode_shows"][rating_key] = show_rating_key
+        except Exception:
+            cache["episodes"].setdefault(rating_key, None)
+            cache["episode_shows"].setdefault(rating_key, None)
+
+    show_rating_key = cache["episode_shows"].get(rating_key)
+    show_title = cache["shows"].get(show_rating_key) if show_rating_key else None
+    return show_title, cache["episodes"].get(rating_key)
+
+
 def _plex_show_metadata(plex, rating_key):
     """Refresh show-level identity and genres once per series, not per episode."""
     show = plex.fetchItem(rating_key)
@@ -693,15 +726,22 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
     }
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
     show_metadata_cache = {}
-    retention_title_cache = {"shows": {}, "episodes": {}}
+    retention_title_cache = {"shows": {}, "episodes": {}, "episode_shows": {}}
 
     for key, record in sorted(
         state["pending"].items(), key=lambda pair: (pair[1]["viewed_at"], pair[0])
     ):
         rating_key = positive_id(key)
         if "series_tvdb" not in record:
+            show_title, episode_title = _plex_episode_names(
+                plex, rating_key, retention_title_cache
+            )
+            if show_title and episode_title:
+                identity = f"Plex series {show_title}, {episode_title}"
+            else:
+                identity = f"Plex episode {rating_key}"
             eligible.exclusions.append(
-                f"Plex episode {rating_key} retained: missing or ambiguous TVDB identifiers."
+                f"{identity} retained: missing or ambiguous TVDB identifiers."
             )
             continue
 
