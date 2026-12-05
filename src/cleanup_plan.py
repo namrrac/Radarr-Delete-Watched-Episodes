@@ -136,7 +136,8 @@ def operation_report(plan, status, **extra):
 
 
 def execute_plans(
-    client, plans, *, apply=False, max_files=10, max_bytes=10_000_000_000, revalidate=None
+    client, plans, *, apply=False, max_files=10, max_bytes=10_000_000_000,
+    revalidate=None, on_deleted=None
 ):
     """Check limits globally; stop on changed eligibility, metadata or any failed call.
 
@@ -253,6 +254,14 @@ def execute_plans(
             phase = "delete"
             client.del_episode_file(plan.file_id)
             results.append(operation_report(plan, "deleted", unmonitor_calls_confirmed=changed))
+            if on_deleted is not None:
+                try:
+                    on_deleted(plan)
+                except Exception as error:
+                    # The remote deletion is confirmed, so preserve that result.
+                    # Stop before another plan if its local history state cannot be saved.
+                    results[-1]["history_state_error"] = type(error).__name__
+                    break
         except Exception as error:
             status = "unconfirmed" if attempted else "blocked"
             # Never expose raw SDK exceptions, URLs or authentication material.
