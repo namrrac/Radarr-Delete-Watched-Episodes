@@ -265,7 +265,9 @@ def test_deleted_callback_runs_before_next_plan_revalidation(client, sonarr_data
     assert [item["status"] for item in results] == ["deleted", "deleted"]
     assert events == [
         ("revalidate", 10),
+        ("revalidate", 10),
         ("deleted", 10),
+        ("revalidate", 11),
         ("revalidate", 11),
         ("deleted", 11),
     ]
