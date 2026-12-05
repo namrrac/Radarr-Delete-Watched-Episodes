@@ -167,6 +167,23 @@ def test_apply_requires_revalidator_and_fingerprint(client, sonarr_data):
         apply(client, [replace(plans[0], identity=None)])
 
 
+def test_snapshot_execution_skips_per_file_metadata_revalidation(client, sonarr_data):
+    plans = plans_for(client, sonarr_data)
+    client.reset_mock()
+
+    results = execute_plans(
+        client, plans, apply=True, revalidate=False
+    )
+
+    assert results[0]["status"] == "deleted"
+    client.get_episode_file.assert_not_called()
+    assert not any(
+        call.kwargs.get("series") is True
+        for call in client.get_episode.call_args_list
+    )
+    client.del_episode_file.assert_called_once_with(10)
+
+
 @pytest.mark.parametrize("fresh", [False, None, 1])
 def test_changed_watch_state_blocks_all_mutation(client, sonarr_data, fresh):
     plans = plans_for(client, sonarr_data)
@@ -349,19 +366,20 @@ def test_cli_defaults_to_preview(capsys, env, client):
     assert report["results"][0]["identity"]["path"]
 
 
-def test_cli_apply_refreshes_discovery(capsys, env, client):
-    discover = Mock(side_effect=[{99: {101, 102}}, {}])
+def test_cli_apply_uses_one_discovery_snapshot(capsys, env, client):
+    discover = Mock(return_value={99: {101, 102}})
     assert (
         main(["--json", "--apply"], env=env, discover=discover, client_factory=lambda *args: client)
-        == 1
+        == 0
     )
-    assert json.loads(capsys.readouterr().out)["results"][0]["status"] == "blocked"
-    assert discover.call_count == 2
-    client.upd_episode.assert_not_called()
+    report = json.loads(capsys.readouterr().out)
+    assert report["results"][0]["status"] == "deleted"
+    assert discover.call_count == 1
+    client.del_episode_file.assert_called_once_with(10)
 
 
-def test_cli_changed_series_mapping_blocks_apply(capsys, env, client):
-    client.get_series.side_effect = [[{"id": 5, "tvdbId": 99}], [{"id": 6, "tvdbId": 99}]]
+def test_cli_uses_initial_sonarr_series_mapping_for_queue(capsys, env, client):
+    client.get_series.return_value = [{"id": 5, "tvdbId": 99}]
     assert (
         main(
             ["--json", "--apply"],
@@ -369,10 +387,12 @@ def test_cli_changed_series_mapping_blocks_apply(capsys, env, client):
             discover=lambda env: {99: {101, 102}},
             client_factory=lambda *args: client,
         )
-        == 1
+        == 0
     )
-    assert json.loads(capsys.readouterr().out)["results"][0]["status"] == "blocked"
-    client.upd_episode.assert_not_called()
+    report = json.loads(capsys.readouterr().out)
+    assert report["results"][0]["status"] == "deleted"
+    client.get_series.assert_called_once_with(id_=99, tvdb=True)
+    client.del_episode_file.assert_called_once_with(10)
 
 
 @pytest.mark.parametrize(
