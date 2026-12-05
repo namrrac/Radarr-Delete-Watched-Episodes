@@ -230,14 +230,33 @@ def test_sonarr_revalidation_lookup_reports_which_read_failed(client, sonarr_dat
 
 
 def test_deleted_callback_runs_before_next_plan_revalidation(client, sonarr_data):
-    plans = plans_for(client, sonarr_data)
+    episodes = [
+        {**episode(1, 101, 10), "seriesId": 5},
+        {**episode(2, 102, 11), "seriesId": 5},
+    ]
+    client.get_episode.side_effect = lambda id_, series=False: (
+        episodes if series else next(item.copy() for item in episodes if item["id"] == id_)
+    )
+    client.upd_episode.side_effect = lambda id_, payload: next(
+        item.update(payload) or {"id": id_, **payload}
+        for item in episodes
+        if item["id"] == id_
+    )
+    client.get_episode_file.side_effect = lambda file_id: {
+        **sonarr_data["file"],
+        "id": file_id,
+        "path": f"/tv/Fixture/episode-{file_id}.mkv",
+    }
+    plans, reasons = plan_series(5, episodes, {101, 102})
+    assert not reasons
+    plans = attach_file_metadata(client, plans)[0]
     events = []
     revalidate = Mock(side_effect=lambda plan: events.append(("revalidate", plan.file_id)) or True)
     on_deleted = Mock(side_effect=lambda plan: events.append(("deleted", plan.file_id)))
 
     results = execute_plans(
         client,
-        [plans[0], replace(plans[0], file_id=11)],
+        plans,
         apply=True,
         revalidate=revalidate,
         on_deleted=on_deleted,
