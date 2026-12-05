@@ -828,11 +828,6 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
         series_id = record["series_tvdb"]
         episode_id = record["episode_tvdb"]
         tags = (sonarr_tags or {}).get(series_id, set())
-        if datetime.fromtimestamp(record["viewed_at"], timezone.utc) >= cutoff:
-            eligible.exclusions.append(
-                f"Sonarr series {series_id}, episode {episode_id} retained: inside retention."
-            )
-            continue
         if "keep" in tags:
             eligible.exclusions.append(
                 f"Sonarr series {series_id}, episode {episode_id} retained: Sonarr Keep tag."
@@ -841,6 +836,11 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
         if delete_default == "false" and "delete" not in tags:
             eligible.exclusions.append(
                 f"Sonarr series {series_id}, episode {episode_id} retained: Delete tag required for keyless Plex history."
+            )
+            continue
+        if datetime.fromtimestamp(record["viewed_at"], timezone.utc) >= cutoff:
+            eligible.exclusions.append(
+                f"Sonarr series {series_id}, episode {episode_id} retained: inside retention."
             )
             continue
         eligible.setdefault(series_id, set()).add(episode_id)
