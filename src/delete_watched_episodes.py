@@ -223,7 +223,73 @@ def _plex_history_timestamp(value):
     return positive_id(value)
 
 
-def _plex_history_metadata(plex, rating_key):
+def _sonarr_episode_tvdb(client, series_tvdb, season_number, episode_number, cache):
+    """Resolve a missing Plex episode GUID through one unique Sonarr series/episode."""
+    try:
+        if isinstance(season_number, bool) or isinstance(episode_number, bool):
+            raise ValueError()
+        season = int(season_number)
+        number = int(episode_number)
+        if season < 0 or number <= 0:
+            raise ValueError()
+    except (TypeError, ValueError):
+        return None
+
+    identity = (series_tvdb, season, number)
+    if identity in cache["resolved"]:
+        return cache["resolved"][identity]
+
+    if series_tvdb not in cache["series"]:
+        matches = client.get_series(id_=series_tvdb, tvdb=True)
+        if not isinstance(matches, list):
+            raise CleanupError("Sonarr TVDB series lookup must return a list.")
+        if len(matches) != 1:
+            cache["series"][series_tvdb] = None
+        else:
+            series = matches[0]
+            try:
+                if positive_id(series.get("tvdbId")) != series_tvdb:
+                    raise ValueError()
+                cache["series"][series_tvdb] = positive_id(series.get("id"))
+            except (AttributeError, TypeError, ValueError):
+                cache["series"][series_tvdb] = None
+
+    sonarr_series_id = cache["series"][series_tvdb]
+    if sonarr_series_id is None:
+        cache["resolved"][identity] = None
+        return None
+
+    if sonarr_series_id not in cache["episodes"]:
+        episodes = client.get_episode(id_=sonarr_series_id, series=True)
+        if not isinstance(episodes, list):
+            raise CleanupError("Sonarr episode lookup must return a list.")
+        cache["episodes"][sonarr_series_id] = episodes
+
+    matches = [
+        item for item in cache["episodes"][sonarr_series_id]
+        if isinstance(item, dict)
+        and not isinstance(item.get("seasonNumber"), bool)
+        and not isinstance(item.get("episodeNumber"), bool)
+        and item.get("seasonNumber") == season
+        and item.get("episodeNumber") == number
+    ]
+    if len(matches) != 1:
+        cache["resolved"][identity] = None
+        return None
+
+    episode = matches[0]
+    try:
+        if episode.get("seriesId") not in (None, sonarr_series_id):
+            raise ValueError()
+        episode_tvdb = positive_id(episode.get("tvdbId"))
+    except (AttributeError, TypeError, ValueError):
+        episode_tvdb = None
+
+    cache["resolved"][identity] = episode_tvdb
+    return episode_tvdb
+
+
+def _plex_history_metadata(plex, rating_key, sonarr_client=None, sonarr_cache=None):
     """Fetch and validate one episode only when a history event is new or uncached."""
     episode = plex.fetchItem(rating_key)
     if (
@@ -246,6 +312,16 @@ def _plex_history_metadata(plex, rating_key):
     show = episode.show()
     series_id = _tvdb(getattr(show, "guids", []))
     episode_id = _tvdb(getattr(episode, "guids", []))
+    if series_id and episode_id is None and sonarr_client is not None:
+        episode_id = _sonarr_episode_tvdb(
+            sonarr_client,
+            series_id,
+            getattr(episode, "seasonNumber", None),
+            getattr(episode, "episodeNumber", None),
+            sonarr_cache if sonarr_cache is not None else {
+                "series": {}, "episodes": {}, "resolved": {}
+            },
+        )
     genres = sorted(
         {
             genre.tag
@@ -490,6 +566,7 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
     metadata_started = time.perf_counter()
     batch = []
     fetched_metadata = set()
+    sonarr_episode_cache = {"series": {}, "episodes": {}, "resolved": {}}
     for rating_key, event_time in sorted(history_events.items()):
         key = str(rating_key)
         completed = state["completed"].get(key)
@@ -507,7 +584,9 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
         if pending and event_time <= pending["viewed_at"] and has_cached_metadata:
             continue
 
-        episode, last_viewed, metadata = _plex_history_metadata(plex, rating_key)
+        episode, last_viewed, metadata = _plex_history_metadata(
+            plex, rating_key, sonarr_client, sonarr_episode_cache
+        )
         effective_time = max(event_time, last_viewed or 0)
         event = {"rating_key": rating_key, "viewed_at": effective_time}
         if metadata:
@@ -528,7 +607,9 @@ def discover_plex(env, days, sonarr_tags=None, *, sonarr_client=None, logger=Non
             or rating_key in fetched_metadata
         ):
             continue
-        episode, last_viewed, metadata = _plex_history_metadata(plex, rating_key)
+        episode, last_viewed, metadata = _plex_history_metadata(
+            plex, rating_key, sonarr_client, sonarr_episode_cache
+        )
         if metadata:
             batch.append(
                 {
