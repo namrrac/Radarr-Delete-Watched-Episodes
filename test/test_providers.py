@@ -99,6 +99,20 @@ def test_plex_retention_uses_episode_timestamp(env, plex_client, age, qualifies)
     assert (101 in eligible.get(99, set())) is qualifies
 
 
+def test_plex_retention_warning_uses_show_and_episode_titles(env, plex_client):
+    _, episodes, show, _ = plex_client
+    episodes[0]._data.set(
+        "lastViewedAt", str(int((NOW - timedelta(days=1)).timestamp()))
+    )
+
+    eligible = runner.discover_plex(env, 2)
+
+    assert (
+        "Plex series Fixture Show, Episode One retained: inside retention."
+        in eligible.exclusions
+    )
+
+
 @pytest.mark.parametrize(
     "attribute,value", [("viewCount", "0"), ("viewOffset", "1000"), ("lastViewedAt", "bad")]
 )
