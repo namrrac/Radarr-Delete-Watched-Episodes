@@ -3,8 +3,11 @@ import logging
 import os
 import subprocess
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -263,3 +266,26 @@ def test_deletion_log_uses_consistent_show_and_episode_names():
         "Deleted and unmonitored: In The City - S01E01 - A New Perspective "
         "[S01E01.mkv] (1000 bytes)." in messages
     )
+
+
+
+def test_log_timestamps_follow_container_timezone(env):
+    previous_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "America/Los_Angeles"
+    time.tzset()
+    logger, handler = configure_logging(env)
+    try:
+        logger.info("Container timezone check.")
+        line = Path(env["LOG_FILE"]).read_text().splitlines()[-1]
+        raw_timestamp = line.split("]", 1)[0].lstrip("[")
+        logged = datetime.strptime(raw_timestamp, "%Y-%m-%d %H:%M:%S,%f")
+        expected = datetime.now(ZoneInfo("America/Los_Angeles")).replace(tzinfo=None)
+        assert abs((logged - expected).total_seconds()) < 5
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+        if previous_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous_tz
+        time.tzset()

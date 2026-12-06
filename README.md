@@ -92,8 +92,9 @@ Readable activity messages go to both stdout and the rotating log file. Use `--j
 | `LOG_FILE` | `output/log.txt` | Append to this file, creating its parent directory when the command runs. |
 | `LOG_LEVEL` | `INFO` | Standard Python level, case-insensitive. Run starts, previews and confirmed deletions use INFO; actionable metadata problems use WARNING; stopped or partial runs use ERROR. |
 | `LOG_RETENTION_WEEKS` | `4` | Keep up to this many weekly rotated backups. `0` keeps all backups. |
+| `TZ` | `America/Los_Angeles` | Container timezone used for log timestamps, weekly rotation, and deletion-history CSV timestamps. Set an IANA timezone such as `America/Los_Angeles`. |
 
-Rotation is due on Monday at midnight in the process's local timezone and happens on the next log write. The timestamp and level prefix retain the original format. The file records run starts, proposed or confirmed deletions, actionable metadata problems, errors and completion summaries. Jellyfin metadata warnings are emitted only for episodes that pass watch, favourite and retention checks. Unresolved TVDB warnings include episode and series names and indicate that no unambiguous Sonarr file fallback was available. Duplicate mappings are still checked across all episodes, including unwatched copies, and warned about when they block an otherwise eligible episode. Routine watch eligibility, favourites and retention exclusions are not logged. `LOG_LEVEL` filters the file; console activity or optional JSON output remains available regardless of that setting.
+The container defaults to Pacific time, including automatic PST/PDT daylight-saving transitions. Set `TZ` in `.env` to another IANA timezone if needed; Docker Compose passes it into the container. Log timestamps, weekly rotation, and deletion audit timestamps use this container timezone. UTC remains in use internally for Plex history checkpoints and retention calculations. Rotation is due on Monday at midnight in the container's local timezone and happens on the next log write. The timestamp and level prefix retain the original format. The file records run starts, proposed or confirmed deletions, actionable metadata problems, errors and completion summaries. Jellyfin metadata warnings are emitted only for episodes that pass watch, favourite and retention checks. Unresolved TVDB warnings include episode and series names and indicate that no unambiguous Sonarr file fallback was available. Duplicate mappings are still checked across all episodes, including unwatched copies, and warned about when they block an otherwise eligible episode. Routine watch eligibility, favourites and retention exclusions are not logged. `LOG_LEVEL` filters the file; console activity or optional JSON output remains available regardless of that setting.
 
 Logging is initialized inside `main()`. Importing modules or requesting `--help` creates no directories or handlers. Each invocation closes its handler; SDK/root logger settings are left alone. Preview writes local logs while remaining read-only against the remote libraries. Invalid logging settings or an unusable log path stop cleanup before network discovery.
 
@@ -109,7 +110,7 @@ docker run --rm --env-file .env -v "$PWD/output:/app/output" sonarr-cleanup
 docker run --rm --env-file .env -v "$PWD/output:/app/output" sonarr-cleanup --apply --max-files 10 --max-bytes 10000000000
 ```
 
-The container defaults to preview. Credentials, local environments, logs and tests are excluded from the image; configuration is supplied at runtime.
+The container defaults to preview. The Docker image defaults to `TZ=America/Los_Angeles` and includes timezone data; Docker Compose can override `TZ` from `.env`. Credentials, local environments, logs and tests are excluded from the image; configuration is supplied at runtime.
 
 The volume above preserves logs when the container is removed. If you change `LOG_FILE`, mount its directory at the corresponding container path.
 
