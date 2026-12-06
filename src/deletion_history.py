@@ -17,8 +17,17 @@ COLUMNS = (
 )
 
 
-def append_deletion(path, *, show_title, episodes, file_path, file_size,
-                    file_id, series_id, deleted_at=None):
+def append_deletion(
+    path,
+    *,
+    show_title,
+    episodes,
+    file_path,
+    file_size,
+    file_id,
+    series_id,
+    deleted_at=None,
+):
     """Append one row per confirmed physical file deletion."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
