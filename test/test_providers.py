@@ -233,6 +233,19 @@ def test_plex_genre_refresh_authorizes_cached_history(env, plex_client):
     assert server.fetchItem.call_count == first_fetches + 2
 
 
+def test_plex_changed_movie_identity_warning_uses_title(env, plex_client):
+    _, movies, _ = plex_client
+    assert runner.discover_plex(env, 2) == {99, 100}
+
+    movies[0].guids[0].id = "tmdb://999"
+    eligible = runner.discover_plex(env, 2)
+
+    assert 99 not in eligible
+    assert (
+        "Plex movie Fixture Movie (2020) retained: current movie identity changed or is ambiguous."
+    ) in eligible.exclusions
+
+
 def test_plex_genre_refresh_keep_overrides_cached_delete_authorization(env, plex_client):
     _, movies, _ = plex_client
     assert runner.discover_plex(env, 2) == {99, 100}

@@ -629,8 +629,15 @@ def discover_plex(env, days, radarr_tags=None, *, radarr_client=None, logger=Non
             movie_metadata_cache[rating_key] = _plex_movie_metadata(plex, rating_key)
         current_tmdb, current_genres = movie_metadata_cache[rating_key]
         if current_tmdb != movie_tmdb:
+            title, year = _plex_retention_name(plex, rating_key, retention_title_cache)
+            if title and year:
+                identity = f"Plex movie {title} ({year})"
+            elif title:
+                identity = f"Plex movie {title}"
+            else:
+                identity = f"Plex movie {movie_tmdb}"
             eligible.exclusions.append(
-                f"Plex movie {movie_tmdb} retained: current movie identity changed or is ambiguous."
+                f"{identity} retained: current movie identity changed or is ambiguous."
             )
             continue
         if "Keep" in current_genres:
