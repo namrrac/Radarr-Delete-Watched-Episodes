@@ -48,6 +48,7 @@ def _empty_state():
     return {
         "version": STATE_VERSION,
         "checkpoint": None,
+        "checkpoints": {},
         "pending": {},
         "completed": {},
         "keyless": {"pending": {}, "unresolved": {}, "resolved": {}, "completed": {}},
@@ -70,9 +71,21 @@ def _validate_state(state):
     if (
         not isinstance(state, dict)
         or not {"version", "checkpoint", "pending", "completed"}.issubset(state)
-        or not set(state).issubset({"version", "checkpoint", "pending", "completed", "keyless"})
+        or not set(state).issubset(
+            {"version", "checkpoint", "checkpoints", "pending", "completed", "keyless"}
+        )
     ):
         raise CleanupError("Plex history state has an invalid structure.")
+    state.setdefault("checkpoints", {})
+    checkpoints = state["checkpoints"]
+    if not isinstance(checkpoints, dict):
+        raise CleanupError("Plex history state checkpoints must be an object.")
+    for section_id, checkpoint in checkpoints.items():
+        try:
+            positive_id(section_id)
+        except ValueError:
+            raise CleanupError("Plex history state checkpoint section ID is invalid.") from None
+        _timestamp(checkpoint, "checkpoint")
     state.setdefault(
         "keyless",
         {"pending": {}, "unresolved": {}, "resolved": {}, "completed": {}},
@@ -219,13 +232,14 @@ def _validate_event_metadata(event):
         _validate_metadata(event)
 
 
-def commit_history_batch(path, events, *, keyless_events=()):
+def commit_history_batch(path, events, *, keyless_events=(), checkpoints=None):
     """
     Merge a fully validated batch of Plex history events and advance its checkpoint.
 
     Rating-key events and keyless history events are persisted atomically with
     the shared checkpoint. Keyless events remain unresolved until Radarr identity
-    and file status have been checked.
+    and file status have been checked. Per-library checkpoints are updated when
+    supplied so adding a Plex library backfills only that library's unseen history.
     """
     state = load_state(path)
     batch = []
@@ -255,7 +269,15 @@ def commit_history_batch(path, events, *, keyless_events=()):
         _year(event.get("year"))
         keyless_batch.append((history_key, viewed_at, dict(event)))
 
-    if not batch and not keyless_batch:
+    checkpoint_updates = {}
+    for section_id, viewed_at in (checkpoints or {}).items():
+        try:
+            section_id = str(positive_id(section_id))
+        except ValueError:
+            raise CleanupError("Plex history checkpoint section ID is invalid.") from None
+        checkpoint_updates[section_id] = _timestamp(viewed_at, "checkpoint")
+
+    if not batch and not keyless_batch and not checkpoint_updates:
         return state
 
     for rating_key, viewed_at, metadata in batch:
@@ -288,8 +310,14 @@ def commit_history_batch(path, events, *, keyless_events=()):
         if existing is None or viewed_at >= existing["viewed_at"]:
             state["keyless"]["unresolved"][history_key] = event
 
+    for section_id, viewed_at in checkpoint_updates.items():
+        existing = state["checkpoints"].get(section_id)
+        state["checkpoints"][section_id] = max(existing or viewed_at, viewed_at)
+
     newest_event = max(
-        [viewed_at for _, viewed_at, _ in batch] + [viewed_at for _, viewed_at, _ in keyless_batch]
+        [viewed_at for _, viewed_at, _ in batch]
+        + [viewed_at for _, viewed_at, _ in keyless_batch]
+        + list(checkpoint_updates.values())
     )
     checkpoint = state["checkpoint"]
     state["checkpoint"] = max(checkpoint or newest_event, newest_event)

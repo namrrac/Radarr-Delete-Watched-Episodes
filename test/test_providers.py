@@ -90,6 +90,47 @@ def test_plex_xml_fixture_uses_scoped_history(env, plex_client):
     server.library.section.return_value.search.assert_not_called()
 
 
+def test_plex_multiple_movie_libraries_union_history(env, plex_client):
+    server, movies, _ = plex_client
+    first = server.library.section.return_value
+    first.key = 2
+    first.type = "movie"
+    second = Mock(key=5, type="movie")
+    server.library.section.side_effect = lambda name: {
+        "Movies": first,
+        "Standup Comedy": second,
+    }[name]
+
+    calls = []
+
+    def history(**kwargs):
+        calls.append(kwargs)
+        movie = movies[0] if kwargs["librarySectionID"] == 2 else movies[1]
+        return [
+            Mock(
+                ratingKey=positive_id_for_test(movie.ratingKey),
+                viewedAt=int(movie._data.attrib["lastViewedAt"]),
+            )
+        ]
+
+    server.history.side_effect = history
+    env["PLEX_LIBRARY"] = "Movies, Standup Comedy"
+
+    assert runner.discover_plex(env, 2) == {99, 100}
+    assert calls == [{"librarySectionID": 2}, {"librarySectionID": 5}]
+    state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
+    assert state["checkpoints"] == {"2": 1735732800, "5": 1735732800}
+
+
+def test_plex_rejects_non_movie_library(env, plex_client):
+    server, _, _ = plex_client
+    server.library.section.return_value.type = "show"
+    env["PLEX_LIBRARY"] = "TV Shows"
+
+    with pytest.raises(runner.CleanupError, match="not a movie library"):
+        runner.discover_plex(env, 2)
+
+
 @pytest.mark.parametrize(
     "age,qualifies",
     [(timedelta(days=2, seconds=1), True), (timedelta(days=2), False), (timedelta(days=1), False)],

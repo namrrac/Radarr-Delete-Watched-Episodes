@@ -18,6 +18,7 @@ def test_missing_state_starts_empty(tmp_path):
     assert state == {
         "version": 1,
         "checkpoint": None,
+        "checkpoints": {},
         "pending": {},
         "completed": {},
         "keyless": {"pending": {}, "unresolved": {}, "resolved": {}, "completed": {}},
@@ -41,6 +42,38 @@ def test_batch_records_pending_and_checkpoint_together(tmp_path):
         "102": {"rating_key": 102, "viewed_at": 1200},
     }
     assert load_state(path) == state
+
+
+def test_batch_records_per_library_checkpoints(tmp_path):
+    path = tmp_path / "history.json"
+
+    state = commit_history_batch(
+        path,
+        [],
+        checkpoints={"1": 1200, "5": 900},
+    )
+
+    assert state["checkpoints"] == {"1": 1200, "5": 900}
+    assert state["checkpoint"] == 1200
+
+    state = commit_history_batch(
+        path,
+        [],
+        checkpoints={"1": 1100, "5": 1500},
+    )
+
+    assert state["checkpoints"] == {"1": 1200, "5": 1500}
+    assert state["checkpoint"] == 1500
+
+
+def test_old_state_without_library_checkpoints_is_upgraded(tmp_path):
+    path = tmp_path / "history.json"
+    path.write_text(json.dumps({"version": 1, "checkpoint": 1200, "pending": {}, "completed": {}}))
+
+    state = load_state(path)
+
+    assert state["checkpoints"] == {}
+    assert state["checkpoint"] == 1200
 
 
 def test_pending_metadata_is_cached_and_refreshed_for_same_playback(tmp_path):

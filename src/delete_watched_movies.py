@@ -159,6 +159,19 @@ def jellyfin_users(env):
     return users
 
 
+def plex_libraries(env):
+    """Return the configured Plex movie library names as a unique ordered list."""
+    raw = env.get("PLEX_LIBRARY", "Movies")
+    if not isinstance(raw, str):
+        raise CleanupError("PLEX_LIBRARY must be a comma-separated list of movie libraries.")
+    names = [name.strip() for name in raw.split(",")]
+    if not names or any(not name for name in names):
+        raise CleanupError("PLEX_LIBRARY must contain movie library names separated by commas.")
+    if len(set(names)) != len(names):
+        raise CleanupError("PLEX_LIBRARY contains duplicate library names.")
+    return names
+
+
 def validate_config(env):
     require_url(env, "RADARR_URL")
     require_env(env, "RADARR_KEY")
@@ -175,6 +188,8 @@ def validate_config(env):
         raise CleanupError("DEFAULT_DELETE must be true or false.")
     elif not env.get("PLEX_LIBRARY", "Movies").strip():
         raise CleanupError("PLEX_LIBRARY cannot be empty.")
+    elif service == "plex":
+        plex_libraries(env)
 
 
 def get_last_played_timestamp(user_data):
@@ -457,59 +472,76 @@ def discover_plex(env, days, radarr_tags=None, *, radarr_client=None, logger=Non
 
     plex_started = time.perf_counter()
     plex = PlexServer(url, token, timeout=30)
-    library = plex.library.section(env.get("PLEX_LIBRARY", "Movies"))
-    section_id = positive_id(getattr(library, "key", None) or getattr(library, "sectionID", None))
-    state = load_state(state_path)
-    checkpoint = state["checkpoint"]
-
-    history_args = {"librarySectionID": section_id}
-    if checkpoint is not None:
-        # A one-day overlap catches events that become visible late or share a
-        # checkpoint second. The state module deduplicates repeated events.
-        history_args["mindate"] = datetime.fromtimestamp(max(1, checkpoint - 86400), timezone.utc)
-
-    history_items = plex.history(**history_args)
-    if logger is not None:
-        logger.info(
-            "Plex connection, library lookup and history request: %.2fs (%d history events).",
-            time.perf_counter() - plex_started,
-            len(history_items),
+    libraries = []
+    seen_sections = set()
+    for name in plex_libraries(env):
+        library = plex.library.section(name)
+        section_id = positive_id(
+            getattr(library, "key", None) or getattr(library, "sectionID", None)
         )
-    parse_started = time.perf_counter()
+        library_type = getattr(library, "type", None)
+        if isinstance(library_type, str) and library_type != "movie":
+            raise CleanupError(f"Plex library {name!r} is not a movie library.")
+        if section_id in seen_sections:
+            raise CleanupError("PLEX_LIBRARY resolves to duplicate Plex library sections.")
+        seen_sections.add(section_id)
+        libraries.append((name, section_id))
+
+    state = load_state(state_path)
     history_events = {}
     keyless_events = {}
-    for item in history_items:
-        viewed_at = _plex_history_timestamp(getattr(item, "viewedAt", None))
-        raw_rating_key = getattr(item, "ratingKey", None)
-        if raw_rating_key not in (None, ""):
-            rating_key = positive_id(raw_rating_key)
-            history_events[rating_key] = max(viewed_at, history_events.get(rating_key, 0))
-            continue
+    section_checkpoints = {}
+    total_history_events = 0
+    for _, section_id in libraries:
+        checkpoint = state["checkpoints"].get(str(section_id))
+        history_args = {"librarySectionID": section_id}
+        if checkpoint is not None:
+            # A one-day overlap catches events that become visible late or share a
+            # checkpoint second. The state module deduplicates repeated events.
+            history_args["mindate"] = datetime.fromtimestamp(
+                max(1, checkpoint - 86400), timezone.utc
+            )
 
-        raw_data = getattr(item, "_data", None)
-        attributes = getattr(raw_data, "attrib", {}) if raw_data is not None else {}
-        event_type = attributes.get("type")
-        if event_type not in (None, "", "movie"):
-            continue
-        history_key = attributes.get("historyKey")
-        title = str(attributes.get("title") or "")
-        year = _optional_year(attributes.get("year"))
-        if not isinstance(history_key, str) or not history_key:
-            history_key = f"fallback:{viewed_at}:{_normalized_title(title)}:{year}"
+        history_items = plex.history(**history_args)
+        total_history_events += len(history_items)
+        section_newest = 0
+        for item in history_items:
+            viewed_at = _plex_history_timestamp(getattr(item, "viewedAt", None))
+            section_newest = max(section_newest, viewed_at)
+            raw_rating_key = getattr(item, "ratingKey", None)
+            if raw_rating_key not in (None, ""):
+                rating_key = positive_id(raw_rating_key)
+                history_events[rating_key] = max(viewed_at, history_events.get(rating_key, 0))
+                continue
 
-        keyless_events[history_key] = {
-            "history_key": history_key,
-            "viewed_at": viewed_at,
-            "title": title,
-            "year": year,
-        }
+            raw_data = getattr(item, "_data", None)
+            attributes = getattr(raw_data, "attrib", {}) if raw_data is not None else {}
+            event_type = attributes.get("type")
+            if event_type not in (None, "", "movie"):
+                continue
+            history_key = attributes.get("historyKey")
+            title = str(attributes.get("title") or "")
+            year = _optional_year(attributes.get("year"))
+            if not isinstance(history_key, str) or not history_key:
+                history_key = f"fallback:{viewed_at}:{_normalized_title(title)}:{year}"
+
+            existing = keyless_events.get(history_key)
+            if existing is None or viewed_at >= existing["viewed_at"]:
+                keyless_events[history_key] = {
+                    "history_key": history_key,
+                    "viewed_at": viewed_at,
+                    "title": title,
+                    "year": year,
+                }
+        if section_newest:
+            section_checkpoints[str(section_id)] = section_newest
 
     if logger is not None:
         logger.info(
-            "Plex history parsing: %.2fs (%d rating-key events, %d keyless events).",
-            time.perf_counter() - parse_started,
-            len(history_events),
-            len(keyless_events),
+            "Plex connection, %d library lookup(s) and history request: %.2fs (%d history events).",
+            len(libraries),
+            time.perf_counter() - plex_started,
+            total_history_events,
         )
     metadata_started = time.perf_counter()
     batch = []
@@ -567,8 +599,13 @@ def discover_plex(env, days, radarr_tags=None, *, radarr_client=None, logger=Non
             len(batch),
         )
     reconcile_started = time.perf_counter()
-    if batch or keyless_events:
-        commit_history_batch(state_path, batch, keyless_events=keyless_events.values())
+    if batch or keyless_events or section_checkpoints:
+        commit_history_batch(
+            state_path,
+            batch,
+            keyless_events=keyless_events.values(),
+            checkpoints=section_checkpoints,
+        )
     if radarr_client is not None:
         state = _reconcile_keyless_radarr(state_path, radarr_client)
     else:
