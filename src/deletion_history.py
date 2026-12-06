@@ -2,8 +2,9 @@
 
 import csv
 import os
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 
 COLUMNS = (
@@ -27,11 +28,12 @@ def append_deletion(
     file_id,
     series_id,
     deleted_at=None,
+    timezone_name="America/Los_Angeles",
 ):
     """Append one row per confirmed physical file deletion."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    stamp = deleted_at or datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    stamp = deleted_at or datetime.now(ZoneInfo(timezone_name)).isoformat(timespec="seconds")
     episode_text = "; ".join(
         f"S{season:02d}E{number:02d} - {title or 'Untitled'}"
         for season, number, title in episodes
