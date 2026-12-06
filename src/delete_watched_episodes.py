@@ -1310,9 +1310,6 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
                 (item["season"], item["number"], item["title"])
                 for item in display.get("episodes", [])
             ]
-            if not episodes:
-                episodes = [(0, episode_id, f"Sonarr episode {episode_id}")
-                            for episode_id, _ in plan.episodes]
             append_deletion(
                 env.get("DELETION_HISTORY_FILE", "output/deletion-history.csv"),
                 show_title=display.get("show_title") or f"Sonarr series {plan.series_id}",
