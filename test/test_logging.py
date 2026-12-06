@@ -6,8 +6,8 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 
