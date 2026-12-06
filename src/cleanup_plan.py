@@ -261,8 +261,8 @@ def execute_plans(
             client.del_episode_file(plan.file_id)
             results.append(operation_report(plan, "deleted", unmonitor_calls_confirmed=changed))
             for callback, error_key in (
-                (on_deleted, "history_state_error"),
                 (on_deleted_record, "deletion_history_error"),
+                (on_deleted, "history_state_error"),
             ):
                 if callback is None:
                     continue
