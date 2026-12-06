@@ -308,6 +308,24 @@ def test_history_state_callback_failure_stops_after_confirmed_deletion(client, s
     assert on_deleted.call_count == 1
 
 
+def test_deletion_history_callback_failure_stops_after_confirmed_deletion(client, sonarr_data):
+    plans = plans_for(client, sonarr_data)
+    callback = Mock(side_effect=OSError("audit file unavailable"))
+
+    results = execute_plans(
+        client,
+        [plans[0], replace(plans[0], file_id=11)],
+        apply=True,
+        revalidate=False,
+        on_deleted_record=callback,
+    )
+
+    assert [item["status"] for item in results] == ["deleted", "not_attempted"]
+    assert results[0]["deletion_history_error"] == "OSError"
+    assert client.del_episode_file.call_count == 1
+    assert callback.call_count == 1
+
+
 def test_partial_failure_stops_remaining_operations(client, sonarr_data):
     plan = plans_for(client, sonarr_data)[0]
     plans = [plan, replace(plan, file_id=11)]

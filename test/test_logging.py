@@ -50,7 +50,7 @@ def test_activity_logs_actions_and_metadata_without_routine_retention(env, clien
     action = "Deleted and unmonitored" if apply else "Would delete and unmonitor"
     for text in (output, contents):
         assert text.count(diagnostic) == 1
-        assert f"{action}: episode.mkv (1000 bytes)." in text
+        assert f"{action}: Fixture Show [episode.mkv] (1000 bytes)." in text
         assert all(reason not in text for reason in routine)
         assert '"exclusions"' not in text and '"results"' not in text
         assert env["SONARR_KEY"] not in text and env["PLEX_TOKEN"] not in text
@@ -85,7 +85,7 @@ def test_partial_failure_is_logged_without_raw_sdk_credentials(env, client, caps
     contents = Path(env["LOG_FILE"]).read_text()
     assert report["results"][0]["status"] == "unconfirmed"
     assert (
-        "[ERROR] Cleanup unconfirmed: episode.mkv; phase delete; 2 unmonitor calls confirmed."
+        "[ERROR] Cleanup unconfirmed: Fixture Show [episode.mkv]; phase delete; 2 unmonitor calls confirmed."
         in contents
     )
     assert "Deleted and unmonitored" not in contents
@@ -236,3 +236,30 @@ def test_authorization_policy_exclusions_are_summarized():
     ) == 1
     assert not any("Series 10" in message for message in messages)
     assert any("Dry run complete: 0 file(s)" in message for message in messages)
+
+
+def test_deletion_log_uses_consistent_show_and_episode_names():
+    report = {
+        "mode": "apply",
+        "planned_files": 1,
+        "planned_bytes": 1000,
+        "exclusions": [],
+        "results": [{
+            "status": "deleted",
+            "file_id": 10,
+            "identity": {"path": "/tv/Generic/S01E01.mkv", "size": 1000},
+            "display": {
+                "show_title": "In The City",
+                "episodes": [{
+                    "season": 1,
+                    "number": 1,
+                    "title": "A New Perspective",
+                }],
+            },
+        }],
+    }
+    messages = [message for _, message in report_events(report)]
+    assert (
+        "Deleted and unmonitored: In The City - S01E01 - A New Perspective "
+        "[S01E01.mkv] (1000 bytes)." in messages
+    )

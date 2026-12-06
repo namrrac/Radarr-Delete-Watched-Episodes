@@ -32,6 +32,7 @@ def env(tmp_path):
         "JELLYFIN_TOKEN": "fixture-token",
         "JELLYFIN_USER_ID": "a" * 32,
         "LOG_FILE": str(tmp_path / "output" / "log.txt"),
+        "DELETION_HISTORY_FILE": str(tmp_path / "output" / "deletion-history.csv"),
     }
 
 

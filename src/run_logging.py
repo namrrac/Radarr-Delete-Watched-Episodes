@@ -87,7 +87,20 @@ def report_events(report):
     for result in results:
         identity = result.get("identity") or {}
         path = identity.get("path")
-        label = PureWindowsPath(path).name if path else f"Sonarr file {result['file_id']}"
+        filename = PureWindowsPath(path).name if path else f"Sonarr file {result['file_id']}"
+        display = result.get("display") or {}
+        show_title = display.get("show_title")
+        episodes = display.get("episodes") or []
+        episode_labels = [
+            f"S{item['season']:02d}E{item['number']:02d} - {item.get('title') or 'Untitled'}"
+            for item in episodes
+        ]
+        if show_title and episode_labels:
+            label = f"{show_title} - {'; '.join(episode_labels)} [{filename}]"
+        elif show_title:
+            label = f"{show_title} [{filename}]"
+        else:
+            label = filename
         status = result["status"]
         if status == "preview":
             yield (
@@ -112,6 +125,11 @@ def report_events(report):
                     f"{result.get('unmonitor_calls_confirmed', 0)} unmonitor calls confirmed. {details}"
                 )
             yield logging.ERROR, f"Cleanup {status}: {label}; {details}"
+        if "deletion_history_error" in result:
+            yield logging.ERROR, (
+                f"Deletion confirmed but CSV history could not be saved for {label}; "
+                "inspect Sonarr and the deletion-history file before another apply."
+            )
 
     failures = sum(
         result["status"] in {"blocked", "unconfirmed", "not_attempted"} for result in results

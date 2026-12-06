@@ -97,7 +97,9 @@ Rotation is due on Monday at midnight in the process's local timezone and happen
 
 Logging is initialized inside `main()`. Importing modules or requesting `--help` creates no directories or handlers. Each invocation closes its handler; SDK/root logger settings are left alone. Preview writes local logs while remaining read-only against the remote libraries. Invalid logging settings or an unusable log path stop cleanup before network discovery.
 
-The file contains sanitized activity messages rather than raw SDK exception messages or authentication values. Do not enable SDK debug logging with production credentials. These logs are not a durable operation journal or a concurrency lock; inspect remote state after uncertain outcomes.
+The file contains sanitized activity messages rather than raw SDK exception messages or authentication values. Deletion lines use the Sonarr show title and episode numbers/titles, followed by the media filename, so the show identity is present even when the filename omits it. Do not enable SDK debug logging with production credentials.
+
+Confirmed file deletions are also appended to `output/deletion-history.csv`. Each row records the deletion timestamp, show title, all episodes contained in the file, full file path, byte size and Sonarr file/series IDs. A row is written only after Sonarr confirms the file deletion. If the CSV cannot be saved, the current deletion remains reported as confirmed, the run stops before processing another file, and exits with an error so the audit trail can be checked. The CSV is an ongoing record from the version that introduces it; it does not reconstruct deletions from earlier runs. Keep the `output` directory on persistent storage.
 
 ## Container
 

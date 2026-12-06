@@ -137,7 +137,7 @@ def operation_report(plan, status, **extra):
 
 def execute_plans(
     client, plans, *, apply=False, max_files=10, max_bytes=10_000_000_000,
-    revalidate=None, on_deleted=None
+    revalidate=None, on_deleted=None, on_deleted_record=None
 ):
     """Execute one prebuilt queue, optionally revalidating each file.
 
@@ -260,14 +260,21 @@ def execute_plans(
             phase = "delete"
             client.del_episode_file(plan.file_id)
             results.append(operation_report(plan, "deleted", unmonitor_calls_confirmed=changed))
-            if on_deleted is not None:
+            for callback, error_key in (
+                (on_deleted_record, "deletion_history_error"),
+                (on_deleted, "history_state_error"),
+            ):
+                if callback is None:
+                    continue
                 try:
-                    on_deleted(plan)
+                    callback(plan)
                 except Exception as error:
                     # The remote deletion is confirmed, so preserve that result.
-                    # Stop before another plan if its local history state cannot be saved.
-                    results[-1]["history_state_error"] = type(error).__name__
+                    # Stop before another plan if local post-delete state cannot be saved.
+                    results[-1][error_key] = type(error).__name__
                     break
+            if any(key in results[-1] for key in ("history_state_error", "deletion_history_error")):
+                break
         except Exception as error:
             status = "unconfirmed" if attempted else "blocked"
             # Never expose raw SDK exceptions, URLs or authentication material.

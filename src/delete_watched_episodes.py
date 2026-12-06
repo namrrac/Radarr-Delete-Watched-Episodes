@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from uuid import UUID
 
 from cleanup_plan import CleanupError, attach_file_metadata, execute_plans, plan_series, positive_id
+from deletion_history import append_deletion
 from jellyfin_match import JellyfinMatcher, relative_path, tvdb_id
 from plex_history_state import (commit_history_batch, complete_pending, complete_keyless_pending, load_state, reconcile_keyless_history)
 from run_logging import configure_logging, log_report
@@ -1109,7 +1110,7 @@ def discover_eligible(env, *, sonarr_client=None, logger=None):
     raise CleanupError("MEDIA_SERVICE must be plex or jellyfin.")
 
 
-def sonarr_match(client, tvdb_id):
+def sonarr_match(client, tvdb_id, *, series_details=None):
     matches = client.get_series(id_=positive_id(tvdb_id), tvdb=True)
     if not isinstance(matches, list):
         raise CleanupError("Sonarr TVDB lookup must return a list.")
@@ -1118,7 +1119,10 @@ def sonarr_match(client, tvdb_id):
     match = matches[0]
     if positive_id(match.get("tvdbId")) != tvdb_id:
         raise CleanupError("Sonarr returned a different series TVDB identifier.")
-    return positive_id(match.get("id"))
+    series_id = positive_id(match.get("id"))
+    if series_details is not None:
+        series_details[series_id] = match
+    return series_id
 
 
 def deletion_limit(cli_value, env, name, default):
@@ -1193,21 +1197,50 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
             logger.info("Discovery phase total: %.2fs.", time.perf_counter() - discovery_started)
         planning_started = time.perf_counter()
         plans, exclusions, series_tvdb = [], list(getattr(eligible, "exclusions", [])), {}
+        plan_display = {}
+        series_by_id = {}
         for tvdb_id, episode_ids in sorted(eligible.items()):
             tvdb_id = positive_id(tvdb_id)
             if not episode_ids:
                 continue
-            series_id = sonarr_match(client, tvdb_id)
+            series_id = sonarr_match(client, tvdb_id, series_details=series_by_id)
             if series_id is None:
                 exclusions.append(f"Series {tvdb_id} skipped: no unique Sonarr match.")
                 continue
             series_tvdb[series_id] = tvdb_id
-            selected, reasons = plan_series(
-                series_id, client.get_episode(id_=series_id, series=True), episode_ids
-            )
+            sonarr_episodes = client.get_episode(id_=series_id, series=True)
+            selected, reasons = plan_series(series_id, sonarr_episodes, episode_ids)
             selected, file_reasons = attach_file_metadata(client, selected)
             plans.extend(selected)
             exclusions.extend(reasons + file_reasons)
+            series_record = series_by_id.get(series_id, {})
+            show_title = str(series_record.get("title") or "").strip()
+            episode_by_id = {
+                positive_id(item.get("id")): item
+                for item in sonarr_episodes
+                if isinstance(item, dict) and item.get("id") not in (None, "")
+            }
+            for plan in selected:
+                episode_labels = []
+                for episode_id, _ in plan.episodes:
+                    episode = episode_by_id.get(episode_id, {})
+                    season = episode.get("seasonNumber")
+                    number = episode.get("episodeNumber")
+                    if (
+                        isinstance(season, int) and not isinstance(season, bool)
+                        and season >= 0
+                        and isinstance(number, int) and not isinstance(number, bool)
+                        and number > 0
+                    ):
+                        episode_labels.append({
+                            "season": season,
+                            "number": number,
+                            "title": str(episode.get("title") or "").strip(),
+                        })
+                plan_display[plan.file_id] = {
+                    "show_title": show_title or f"Sonarr series {series_id}",
+                    "episodes": episode_labels,
+                }
 
         if logger is not None:
             logger.info(
@@ -1271,6 +1304,22 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
                             completed_at,
                         )
 
+        def record_deletion_history(plan):
+            display = plan_display.get(plan.file_id, {})
+            episodes = [
+                (item["season"], item["number"], item["title"])
+                for item in display.get("episodes", [])
+            ]
+            append_deletion(
+                env.get("DELETION_HISTORY_FILE", "output/deletion-history.csv"),
+                show_title=display.get("show_title") or f"Sonarr series {plan.series_id}",
+                episodes=episodes,
+                file_path=plan.identity.path,
+                file_size=plan.identity.size,
+                file_id=plan.file_id,
+                series_id=plan.series_id,
+            )
+
         # Plex plans are built from one complete discovery snapshot. Plex
         # history has a 2-7 day retention window, so repeating discovery and
         # Sonarr membership reads for every file adds cost without useful value.
@@ -1294,7 +1343,12 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
             max_bytes=max_bytes,
             revalidate=provider_revalidation,
             on_deleted=record_deleted_history if args.apply else None,
+            on_deleted_record=record_deletion_history if args.apply else None,
         )
+        for result in results:
+            display = plan_display.get(result.get("file_id"))
+            if display:
+                result["display"] = display
         if logger is not None:
             logger.info(
                 "Plan execution: %.2fs (%d result records).",
@@ -1318,6 +1372,7 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
             if any(
                 r["status"] in {"blocked", "unconfirmed", "not_attempted"}
                 or "history_state_error" in r
+                or "deletion_history_error" in r
                 for r in results
             )
             else 0
