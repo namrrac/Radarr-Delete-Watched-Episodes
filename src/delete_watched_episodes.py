@@ -1110,7 +1110,7 @@ def discover_eligible(env, *, sonarr_client=None, logger=None):
     raise CleanupError("MEDIA_SERVICE must be plex or jellyfin.")
 
 
-def sonarr_match(client, tvdb_id):
+def sonarr_match(client, tvdb_id, *, series_details=None):
     matches = client.get_series(id_=positive_id(tvdb_id), tvdb=True)
     if not isinstance(matches, list):
         raise CleanupError("Sonarr TVDB lookup must return a list.")
@@ -1119,7 +1119,10 @@ def sonarr_match(client, tvdb_id):
     match = matches[0]
     if positive_id(match.get("tvdbId")) != tvdb_id:
         raise CleanupError("Sonarr returned a different series TVDB identifier.")
-    return positive_id(match.get("id"))
+    series_id = positive_id(match.get("id"))
+    if series_details is not None:
+        series_details[series_id] = match
+    return series_id
 
 
 def deletion_limit(cli_value, env, name, default):
@@ -1195,19 +1198,12 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
         planning_started = time.perf_counter()
         plans, exclusions, series_tvdb = [], list(getattr(eligible, "exclusions", [])), {}
         plan_display = {}
-        series_records = client.get_series()
-        if not isinstance(series_records, list):
-            raise CleanupError("Sonarr series lookup must return a list.")
-        series_by_id = {
-            positive_id(item.get("id")): item
-            for item in series_records
-            if isinstance(item, dict) and item.get("id") not in (None, "")
-        }
+        series_by_id = {}
         for tvdb_id, episode_ids in sorted(eligible.items()):
             tvdb_id = positive_id(tvdb_id)
             if not episode_ids:
                 continue
-            series_id = sonarr_match(client, tvdb_id)
+            series_id = sonarr_match(client, tvdb_id, series_details=series_by_id)
             if series_id is None:
                 exclusions.append(f"Series {tvdb_id} skipped: no unique Sonarr match.")
                 continue
