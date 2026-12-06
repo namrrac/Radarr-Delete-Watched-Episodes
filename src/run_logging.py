@@ -1,14 +1,24 @@
 """Per-invocation rotating file logging, configured only by the CLI."""
 
 import logging
+import os
+import time as system_time
 from datetime import time
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path, PureWindowsPath
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cleanup_plan import CleanupError
 
 
 def configure_logging(env):
+    timezone_name = env.get("LOCAL_TIMEZONE", "America/Los_Angeles").strip()
+    try:
+        ZoneInfo(timezone_name)
+        os.environ["TZ"] = timezone_name
+        system_time.tzset()
+    except (ZoneInfoNotFoundError, ValueError, AttributeError):
+        raise CleanupError("LOCAL_TIMEZONE must be a valid IANA timezone.") from None
     log_file = env.get("LOG_FILE", "output/log.txt").strip()
     if not log_file:
         raise CleanupError("LOG_FILE cannot be empty.")
