@@ -28,12 +28,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t sonarr-cleanup:test .
-      - run: docker run --rm --network none sonarr-cleanup:test --help
+      - run: docker build -t radarr-cleanup:test .
+      - run: docker run --rm --network none radarr-cleanup:test --help
       - name: Missing configuration fails without starting cleanup
         run: |
           set +e
-          output=$(docker run --rm --network none sonarr-cleanup:test --json)
+          output=$(docker run --rm --network none radarr-cleanup:test --json)
           result=$?
           set -e
           test "$result" -eq 1

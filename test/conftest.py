@@ -9,8 +9,8 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture
-def sonarr_data():
-    return json.loads((FIXTURES / "sonarr.json").read_text())
+def radarr_data():
+    return json.loads((FIXTURES / "radarr.json").read_text())
 
 
 @pytest.fixture
@@ -21,12 +21,13 @@ def jellyfin_data():
 @pytest.fixture
 def env(tmp_path):
     return {
-        "SONARR_URL": "https://sonarr.invalid",
-        "SONARR_KEY": "fixture-key",
+        "RADARR_URL": "https://radarr.invalid",
+        "RADARR_KEY": "fixture-key",
         "MEDIA_SERVICE": "plex",
         "WATCH_POLICY": "selected-user",
         "PLEX_URL": "https://plex.invalid",
         "PLEX_TOKEN": "fixture-token",
+        "PLEX_LIBRARY": "Movies",
         "PLEX_HISTORY_STATE_FILE": str(tmp_path / "plex-history-state.json"),
         "JELLYFIN_URL": "https://jellyfin.invalid",
         "JELLYFIN_TOKEN": "fixture-token",
@@ -37,22 +38,29 @@ def env(tmp_path):
 
 
 @pytest.fixture
-def client(sonarr_data):
+def client(radarr_data):
     client = Mock()
-    client.get_series.return_value = deepcopy(sonarr_data["series"])
-    episodes = deepcopy(sonarr_data["episodes"])
+    movies = deepcopy(radarr_data["movies"])
+    files = deepcopy(radarr_data["files"])
+    client.get_tag.return_value = deepcopy(radarr_data["tags"])
 
-    def get_episode(id_, series=False):
-        if series:
-            return deepcopy(episodes)
-        return deepcopy(next((item for item in episodes if item["id"] == id_), {}))
+    def get_movie(id_=None, tmdb=False):
+        if tmdb:
+            return deepcopy([movie for movie in movies if movie["tmdbId"] == id_])
+        if id_ is not None:
+            return deepcopy(next((movie for movie in movies if movie["id"] == id_), {}))
+        return deepcopy(movies)
 
-    def update_episode(id_, payload):
-        item = next(item for item in episodes if item["id"] == id_)
-        item.update(payload)
-        return {"id": id_, **payload}
+    def update_movie(data):
+        movie = next((item for item in movies if item["id"] == data.get("id")), None)
+        if movie is None:
+            return {}
+        movie.update(deepcopy(data))
+        return deepcopy(movie)
 
-    client.get_episode.side_effect = get_episode
-    client.get_episode_file.return_value = deepcopy(sonarr_data["file"])
-    client.upd_episode.side_effect = update_episode
+    client.get_movie.side_effect = get_movie
+    client.upd_movie.side_effect = update_movie
+    client.get_movie_file.return_value = deepcopy(files[0])
+    client.get_movie_file.side_effect = lambda file_id: client.get_movie_file.return_value
+    client.del_movie_file.return_value = None
     return client

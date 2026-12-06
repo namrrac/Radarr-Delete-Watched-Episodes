@@ -1,6 +1,5 @@
-"""Pure file-level planning and the explicitly enabled mutation boundary."""
+"""Pure movie-level planning and the explicitly enabled mutation boundary."""
 
-from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
@@ -9,7 +8,9 @@ from pathlib import PurePosixPath, PureWindowsPath
 class CleanupError(ValueError):
     """A locally generated, credential-free reason safe for user reports."""
 
-    def __init__(self, message="Cleanup planning failed closed.", *, phase=None, exception_type=None):
+    def __init__(
+        self, message="Cleanup planning failed closed.", *, phase=None, exception_type=None
+    ):
         super().__init__(message)
         self.phase = phase
         self.exception_type = exception_type
@@ -24,9 +25,9 @@ class FileIdentity:
 
 @dataclass(frozen=True)
 class FilePlan:
-    series_id: int
+    movie_id: int
     file_id: int
-    episodes: tuple[tuple[int, int], ...]  # (Sonarr episode ID, TVDB ID)
+    tmdb_id: int
     identity: FileIdentity | None = None
 
 
@@ -39,58 +40,46 @@ def positive_id(value) -> int:
     return int(text)
 
 
-def plan_series(series_id, episodes, eligible_tvdb_ids):
-    """Require complete, unambiguous membership for every physical file."""
-    series_id = positive_id(series_id)
-    eligible = {positive_id(item) for item in eligible_tvdb_ids}
-    if not isinstance(episodes, list):
-        raise CleanupError("Sonarr episodes must be a complete list.")
-    groups = defaultdict(list)
-    seen, seen_tvdb = set(), set()
-    for episode in episodes:
-        try:
-            if not isinstance(episode, dict):
-                raise CleanupError
-            episode_id = positive_id(episode.get("id"))
-            if episode_id in seen:
-                raise CleanupError
-            seen.add(episode_id)
-            if "seriesId" in episode and positive_id(episode["seriesId"]) != series_id:
-                raise CleanupError
-            if type(episode.get("hasFile")) is not bool:
-                raise CleanupError
-            raw_tvdb = episode.get("tvdbId")
-            tvdb_id = positive_id(raw_tvdb) if raw_tvdb not in (None, 0, "0") else None
-            if tvdb_id is not None:
-                if tvdb_id in seen_tvdb:
-                    raise CleanupError
-                seen_tvdb.add(tvdb_id)
-            if episode["hasFile"] is False:
-                if type(episode.get("episodeFileId")) is not int or episode["episodeFileId"] != 0:
-                    raise CleanupError
-                continue
-            file_id = positive_id(episode.get("episodeFileId"))
-            if tvdb_id is None:
-                raise CleanupError
-        except ValueError:
-            return [], [f"Series {series_id} skipped: incomplete or ambiguous episode metadata."]
-        groups[file_id].append((episode_id, tvdb_id))
-    plans, reasons = [], []
-    for file_id, members in sorted(groups.items()):
-        if all(tvdb in eligible for _, tvdb in members):
-            plans.append(FilePlan(series_id, file_id, tuple(sorted(members))))
-        else:
-            reasons.append(
-                f"Series {series_id}, file {file_id} retained: not every episode has eligible watch evidence."
-            )
-    return plans, reasons
+def _movie_file_id(movie):
+    raw = movie.get("movieFileId")
+    if raw in (None, 0, "0") and isinstance(movie.get("movieFile"), dict):
+        raw = movie["movieFile"].get("id")
+    return positive_id(raw)
 
 
-def file_identity(data, *, file_id, series_id):
+def plan_movie(movie_id, movie, eligible_tmdb_id):
+    """Require one complete, unambiguous Radarr movie/file relationship."""
+    movie_id = positive_id(movie_id)
+    eligible_tmdb_id = positive_id(eligible_tmdb_id)
+    try:
+        if not isinstance(movie, dict):
+            raise CleanupError
+        if positive_id(movie.get("id")) != movie_id:
+            raise CleanupError
+        tmdb_id = positive_id(movie.get("tmdbId"))
+        if tmdb_id != eligible_tmdb_id:
+            raise CleanupError
+        if type(movie.get("hasFile")) is not bool:
+            raise CleanupError
+        if movie["hasFile"] is False:
+            # A movie without a file is outside cleanup. Inconsistent file
+            # fields still fail closed rather than being silently ignored.
+            if movie.get("movieFileId") not in (None, 0, "0"):
+                raise CleanupError
+            if movie.get("movieFile") not in (None, {}):
+                raise CleanupError
+            return [], []
+        file_id = _movie_file_id(movie)
+    except (AttributeError, TypeError, ValueError):
+        return [], [f"Movie {movie_id} skipped: incomplete or ambiguous movie metadata."]
+    return [FilePlan(movie_id, file_id, tmdb_id)], []
+
+
+def file_identity(data, *, file_id, movie_id):
     if not isinstance(data, dict):
-        raise CleanupError("Missing Sonarr file metadata.")
-    if positive_id(data.get("id")) != file_id or positive_id(data.get("seriesId")) != series_id:
-        raise CleanupError("Sonarr file identity does not match its episode membership.")
+        raise CleanupError("Missing Radarr file metadata.")
+    if positive_id(data.get("id")) != file_id or positive_id(data.get("movieId")) != movie_id:
+        raise CleanupError("Radarr file identity does not match its movie relationship.")
     path, date_added = data.get("path"), data.get("dateAdded")
     size = data.get("size")
     if (
@@ -99,17 +88,17 @@ def file_identity(data, *, file_id, series_id):
         or not isinstance(date_added, str)
         or not date_added.strip()
     ):
-        raise CleanupError("Incomplete Sonarr file fingerprint.")
+        raise CleanupError("Incomplete Radarr file fingerprint.")
     if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-        raise CleanupError("Sonarr file size must be a positive integer.")
+        raise CleanupError("Radarr file size must be a positive integer.")
     if not PurePosixPath(path).is_absolute() and not PureWindowsPath(path).is_absolute():
-        raise CleanupError("Sonarr file path must be absolute.")
+        raise CleanupError("Radarr file path must be absolute.")
     try:
         stamp = datetime.fromisoformat(date_added.replace("Z", "+00:00"))
         if stamp.tzinfo is None:
             raise ValueError
     except ValueError:
-        raise CleanupError("Sonarr file import date must have a valid timezone.") from None
+        raise CleanupError("Radarr file import date must have a valid timezone.") from None
     return FileIdentity(path, size, date_added)
 
 
@@ -118,13 +107,13 @@ def attach_file_metadata(client, plans):
     for plan in plans:
         try:
             identity = file_identity(
-                client.get_episode_file(plan.file_id),
+                client.get_movie_file(plan.file_id),
                 file_id=plan.file_id,
-                series_id=plan.series_id,
+                movie_id=plan.movie_id,
             )
         except ValueError:
             reasons.append(
-                f"Series {plan.series_id}, file {plan.file_id} retained: invalid file metadata."
+                f"Movie {plan.movie_id}, file {plan.file_id} retained: invalid file metadata."
             )
             continue
         selected.append(replace(plan, identity=identity))
@@ -135,15 +124,55 @@ def operation_report(plan, status, **extra):
     return {**asdict(plan), "status": status, **extra}
 
 
+def _confirm_movie(client, plan):
+    movie = client.get_movie(id_=plan.movie_id)
+    if not isinstance(movie, dict):
+        raise CleanupError("Radarr returned an invalid movie record.")
+    if positive_id(movie.get("id")) != plan.movie_id:
+        raise CleanupError("Radarr returned a different movie identifier.")
+    if positive_id(movie.get("tmdbId")) != plan.tmdb_id:
+        raise CleanupError("Radarr TMDB identity changed.")
+    if _movie_file_id(movie) != plan.file_id:
+        raise CleanupError("Radarr file membership changed.")
+    return movie
+
+
+def unmonitor_movie(client, plan):
+    """Unmonitor one movie and confirm the resulting state with a fresh GET."""
+    movie = _confirm_movie(client, plan)
+    if movie.get("monitored") is not False:
+        updated = dict(movie)
+        updated["monitored"] = False
+        try:
+            client.upd_movie(updated)
+        except Exception:
+            # The GET below is authoritative; never retry the mutation.
+            pass
+    confirmed = client.get_movie(id_=plan.movie_id)
+    if (
+        not isinstance(confirmed, dict)
+        or positive_id(confirmed.get("id")) != plan.movie_id
+        or confirmed.get("monitored") is not False
+    ):
+        raise CleanupError("Radarr did not confirm unmonitoring.")
+
+
 def execute_plans(
-    client, plans, *, apply=False, max_files=10, max_bytes=10_000_000_000,
-    revalidate=None, on_deleted=None, on_deleted_record=None
+    client,
+    plans,
+    *,
+    apply=False,
+    max_files=10,
+    max_bytes=10_000_000_000,
+    revalidate=None,
+    on_deleted=None,
+    on_deleted_record=None,
 ):
     """Execute one prebuilt queue, optionally revalidating each file.
 
     Revalidation is available for providers/workflows that need it. Passing
     False deliberately uses the queue snapshot without per-file rediscovery or
-    Sonarr metadata reads. There is no cross-provider transaction.
+    Radarr metadata reads. There is no cross-provider transaction.
     A zero limit disables only that cap.
     """
     for name, limit in (("max_files", max_files), ("max_bytes", max_bytes)):
@@ -154,14 +183,11 @@ def execute_plans(
         raise CleanupError("Duplicate file operations are not permitted.")
     if not apply:
         return [
-            operation_report(
-                p, "preview", reason="Every contained episode has eligible watch evidence."
-            )
+            operation_report(p, "preview", reason="The movie has eligible watch evidence.")
             for p in plans
         ]
-    if (
-        (revalidate is None or (revalidate is not False and not callable(revalidate)))
-        or any(p.identity is None for p in plans)
+    if (revalidate is None or (revalidate is not False and not callable(revalidate))) or any(
+        p.identity is None for p in plans
     ):
         raise CleanupError("Apply requires file fingerprints and an explicit revalidation policy.")
     if (max_files > 0 and len(plans) > max_files) or (
@@ -191,42 +217,38 @@ def execute_plans(
             is not True
         ):
             raise CleanupError(
-                "Media eligibility or Sonarr series mapping changed.",
+                "Media eligibility or Radarr movie mapping changed.",
                 phase=f"{prefix}_eligibility",
             )
         fresh = call(
-            "sonarr_episode_list",
-            "Sonarr episode-list lookup",
-            lambda: client.get_episode(id_=plan.series_id, series=True),
+            "radarr_movie_lookup",
+            "Radarr movie lookup",
+            lambda: client.get_movie(id_=plan.movie_id),
         )
         rechecked, _ = call(
-            "sonarr_episode_membership",
-            "Sonarr episode membership validation",
-            lambda: plan_series(
-                plan.series_id, fresh, [tvdb for _, tvdb in plan.episodes]
-            ),
+            "radarr_movie_membership",
+            "Radarr movie membership validation",
+            lambda: plan_movie(plan.movie_id, fresh, plan.tmdb_id),
         )
         if replace(plan, identity=None) not in rechecked:
             raise CleanupError(
-                "Sonarr file membership or identifiers changed.",
-                phase=f"{prefix}_sonarr_episode_membership",
+                "Radarr movie or file membership changed.",
+                phase=f"{prefix}_radarr_movie_membership",
             )
         file_data = call(
-            "sonarr_file_metadata",
-            "Sonarr episode-file lookup",
-            lambda: client.get_episode_file(plan.file_id),
+            "radarr_file_metadata",
+            "Radarr movie-file lookup",
+            lambda: client.get_movie_file(plan.file_id),
         )
         identity = call(
-            "sonarr_file_fingerprint",
-            "Sonarr file fingerprint validation",
-            lambda: file_identity(
-                file_data, file_id=plan.file_id, series_id=plan.series_id
-            ),
+            "radarr_file_fingerprint",
+            "Radarr file fingerprint validation",
+            lambda: file_identity(file_data, file_id=plan.file_id, movie_id=plan.movie_id),
         )
         if identity != plan.identity:
             raise CleanupError(
-                "Sonarr file fingerprint changed.",
-                phase=f"{prefix}_sonarr_file_fingerprint",
+                "Radarr file fingerprint changed.",
+                phase=f"{prefix}_radarr_file_fingerprint",
             )
 
     results = []
@@ -235,30 +257,15 @@ def execute_plans(
         try:
             if revalidate is not False:
                 check(plan, "revalidation")
-            for episode_id, _ in plan.episodes:
-                phase, attempted = "unmonitor", True
-                # The PUT may succeed remotely even if PyArr cannot parse its
-                # response (for example, an empty HTTP 204 response). Confirm
-                # the resulting state with a separate GET instead.
-                try:
-                    client.upd_episode(episode_id, {"monitored": False})
-                except Exception:
-                    # The GET below is authoritative; never retry the mutation.
-                    pass
-                updated = client.get_episode(id_=episode_id)
-                if (
-                    not isinstance(updated, dict)
-                    or positive_id(updated.get("id")) != episode_id
-                    or updated.get("monitored") is not False
-                ):
-                    raise CleanupError("Sonarr did not confirm unmonitoring.")
-                changed += 1
+            phase, attempted = "unmonitor", True
+            unmonitor_movie(client, plan)
+            changed = 1
             # Revalidating workflows repeat the read-only check after unmonitoring.
             if revalidate is not False:
                 phase = "revalidation_before_delete"
                 check(plan, "revalidation_before_delete")
             phase = "delete"
-            client.del_episode_file(plan.file_id)
+            client.del_movie_file(plan.file_id)
             results.append(operation_report(plan, "deleted", unmonitor_calls_confirmed=changed))
             for callback, error_key in (
                 (on_deleted_record, "deletion_history_error"),

@@ -4,6 +4,8 @@ import time
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from deletion_history import COLUMNS, append_deletion
 
 
@@ -11,22 +13,26 @@ def test_append_deletion_creates_header_and_quoted_rows(tmp_path):
     path = tmp_path / "output" / "deletion-history.csv"
     append_deletion(
         path,
-        show_title="Parks and Recreation",
-        episodes=[(2, 23, "The Master Plan"), (2, 24, 'Freddy, "Spaghetti"')],
-        file_path="/tv/Parks and Recreation/Season 02/file, name.mkv",
+        movie_title="Parks and Recreation",
+        year=2020,
+        tmdb_id=99,
+        imdb_id="tt0000099",
+        file_path="/movies/Parks and Recreation (2020)/file, name.mkv",
         file_size=123456,
         file_id=10,
-        series_id=5,
+        movie_id=5,
         deleted_at="2026-12-05T08:31:15-08:00",
     )
     append_deletion(
         path,
-        show_title="Parks and Recreation",
-        episodes=[(1, 1, "Pilot")],
-        file_path="/tv/Parks and Recreation/Season 01/pilot.mkv",
+        movie_title="Second Movie",
+        year=2021,
+        tmdb_id=100,
+        imdb_id=None,
+        file_path="/movies/Second Movie (2021)/second.mkv",
         file_size=654321,
         file_id=11,
-        series_id=5,
+        movie_id=6,
         deleted_at="2026-12-05T08:32:15-08:00",
     )
 
@@ -35,13 +41,18 @@ def test_append_deletion_creates_header_and_quoted_rows(tmp_path):
 
     assert tuple(rows[0]) == COLUMNS
     assert len(rows) == 2
-    assert rows[0]["episodes"] == 'S02E23 - The Master Plan; S02E24 - Freddy, "Spaghetti"'
-    assert rows[0]["file_path"] == "/tv/Parks and Recreation/Season 02/file, name.mkv"
+    assert rows[0]["movie_title"] == "Parks and Recreation"
+    assert rows[0]["year"] == "2020"
+    assert rows[0]["tmdb_id"] == "99"
+    assert rows[0]["imdb_id"] == "tt0000099"
+    assert rows[0]["file_path"] == "/movies/Parks and Recreation (2020)/file, name.mkv"
     assert rows[0]["file_size_bytes"] == "123456"
-    assert rows[1]["episodes"] == "S01E01 - Pilot"
+    assert rows[0]["radarr_file_id"] == "10"
+    assert rows[0]["radarr_movie_id"] == "5"
+    assert rows[1]["imdb_id"] == ""
 
 
-
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset is unavailable")
 def test_append_deletion_uses_container_timezone(tmp_path):
     previous_tz = os.environ.get("TZ")
     os.environ["TZ"] = "America/Los_Angeles"
@@ -50,12 +61,14 @@ def test_append_deletion_uses_container_timezone(tmp_path):
     try:
         append_deletion(
             path,
-            show_title="Local Time Test",
-            episodes=[],
-            file_path="/tv/Local Time Test/file.mkv",
+            movie_title="Local Time Test",
+            year=2020,
+            tmdb_id=99,
+            imdb_id=None,
+            file_path="/movies/Local Time Test/file.mkv",
             file_size=1,
             file_id=12,
-            series_id=6,
+            movie_id=6,
         )
 
         with path.open(newline="", encoding="utf-8") as stream:

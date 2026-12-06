@@ -3,7 +3,7 @@
 import logging
 from datetime import time
 from logging.handlers import TimedRotatingFileHandler
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 from cleanup_plan import CleanupError
 
@@ -46,7 +46,7 @@ def configure_logging(env):
     handler.setFormatter(logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s"))
     # A private logger keeps repeated invocations independent and leaves the
     # root/SDK loggers untouched. No handlers are installed during import.
-    logger = logging.Logger("sonarr_delete_watched_episodes", level=levels[raw_level])
+    logger = logging.Logger("radarr_delete_watched_movies", level=levels[raw_level])
     logger.propagate = False
     logger.addHandler(handler)
     return logger, handler
@@ -57,8 +57,18 @@ ROUTINE_RETENTION_REASONS = (
     "retained: unwatched, in progress or inside retention.",
     "retained: ambiguous, protected, in progress or outside watch policy.",
     "retained: missing user metadata.",
-    "retained: not every episode has eligible watch evidence.",
+    "retained: no eligible movie watch evidence.",
 )
+
+
+def _movie_label(display, fallback):
+    title = str(display.get("movie_title") or "").strip()
+    year = display.get("year")
+    if title and isinstance(year, int) and not isinstance(year, bool):
+        return f"{title} ({year})"
+    if title:
+        return title
+    return fallback
 
 
 def report_events(report):
@@ -68,13 +78,12 @@ def report_events(report):
         return
     exclusions = report.get("exclusions", [])
     authorization_count = sum(
-        reason.endswith("retained: authorization policy.")
-        for reason in exclusions
+        reason.endswith("retained: authorization policy.") for reason in exclusions
     )
     if authorization_count:
         yield (
             logging.INFO,
-            f"{authorization_count} episode(s) retained by authorization policy; "
+            f"{authorization_count} movie(s) retained by authorization policy; "
             "individual routine exclusions are summarized.",
         )
     for reason in dict.fromkeys(exclusions):
@@ -87,35 +96,25 @@ def report_events(report):
     for result in results:
         identity = result.get("identity") or {}
         path = identity.get("path")
-        filename = PureWindowsPath(path).name if path else f"Sonarr file {result['file_id']}"
+        filename = Path(path).name if path else f"Radarr file {result['file_id']}"
         display = result.get("display") or {}
-        show_title = display.get("show_title")
-        episodes = display.get("episodes") or []
-        episode_labels = [
-            f"S{item['season']:02d}E{item['number']:02d} - {item.get('title') or 'Untitled'}"
-            for item in episodes
-        ]
-        if show_title and episode_labels:
-            label = f"{show_title} - {'; '.join(episode_labels)} [{filename}]"
-        elif show_title:
-            label = f"{show_title} [{filename}]"
-        else:
-            label = filename
+        label = _movie_label(display, f"Radarr movie {result['movie_id']}")
+        rendered = f"{label} [{filename}]"
         status = result["status"]
         if status == "preview":
             yield (
                 logging.INFO,
-                f"Would delete and unmonitor: {label} ({identity.get('size', 0)} bytes).",
+                f"Would delete and unmonitor: {rendered} ({identity.get('size', 0)} bytes).",
             )
         elif status == "deleted":
             yield (
                 logging.INFO,
-                f"Deleted and unmonitored: {label} ({identity.get('size', 0)} bytes).",
+                f"Deleted and unmonitored: {rendered} ({identity.get('size', 0)} bytes).",
             )
         elif status == "not_attempted":
             yield (
                 logging.ERROR,
-                f"Not attempted: {label}; cleanup stopped after an earlier failure.",
+                f"Not attempted: {rendered}; cleanup stopped after an earlier failure.",
             )
         else:
             details = result.get("reason", "Inspect remote state before another apply run.")
@@ -124,11 +123,14 @@ def report_events(report):
                     f"phase {result.get('phase', 'unknown')}; "
                     f"{result.get('unmonitor_calls_confirmed', 0)} unmonitor calls confirmed. {details}"
                 )
-            yield logging.ERROR, f"Cleanup {status}: {label}; {details}"
+            yield logging.ERROR, f"Cleanup {status}: {rendered}; {details}"
         if "deletion_history_error" in result:
-            yield logging.ERROR, (
-                f"Deletion confirmed but CSV history could not be saved for {label}; "
-                "inspect Sonarr and the deletion-history file before another apply."
+            yield (
+                logging.ERROR,
+                (
+                    f"Deletion confirmed but CSV history could not be saved for {rendered}; "
+                    "inspect Radarr and the deletion-history file before another apply."
+                ),
             )
 
     failures = sum(

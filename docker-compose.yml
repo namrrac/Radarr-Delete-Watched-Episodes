@@ -1,8 +1,8 @@
 
 services:
-  sonarr-delete-watched:
+  radarr-delete-watched:
     build: .
-    container_name: sonarr-delete-watched
+    container_name: radarr-delete-watched
     env_file:
       - .env
     volumes:
@@ -10,11 +10,10 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:
-      - sonarr_default
+      - radarr_default
     user: "1000:1000"
     restart: "no"
 
 networks:
-  sonarr_default:
+  radarr_default:
     external: true
-

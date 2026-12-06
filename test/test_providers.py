@@ -8,9 +8,9 @@ from unittest.mock import Mock
 import pytest
 import requests
 
-import delete_watched_episodes as runner
-from cleanup_plan import attach_file_metadata, execute_plans, plan_series, positive_id
-from sonarr_client import create_sonarr_client
+import delete_watched_movies as runner
+from cleanup_plan import attach_file_metadata, execute_plans, plan_movie, positive_id
+from radarr_client import create_radarr_client
 
 NOW = datetime(2026, 1, 3, 12, tzinfo=timezone.utc)
 
@@ -31,32 +31,31 @@ def fixed_clock(monkeypatch):
 
 @pytest.fixture
 def plex_client(monkeypatch):
-    from plexapi.video import Episode, Show
+    from plexapi.video import Movie
 
     root = ET.parse(Path(__file__).parent / "fixtures" / "plex.xml").getroot()
     server = Mock()
-    server.extra_shows = []
-    show = Show(server, root[0], initpath=root[0].get("key"))
-    show._initpath = show._details_key
-    episodes = [Episode(server, item, initpath=item.get("key")) for item in root[1:]]
-    for episode in episodes:
-        monkeypatch.setattr(episode, "show", lambda: show)
+    server.extra_movies = []
+    movies = [Movie(server, item, initpath=item.get("key")) for item in root]
+    for movie in movies:
+        # The fixture XML is the movie's full metadata response.
+        movie._initpath = movie._details_key
     library = server.library.section.return_value
     library.key = 2
 
     def history(**kwargs):
         assert kwargs["librarySectionID"] == 2
         events = []
-        for episode in episodes:
+        for movie in movies:
             try:
-                viewed_at = int(episode._data.attrib["lastViewedAt"])
+                viewed_at = int(movie._data.attrib["lastViewedAt"])
             except (KeyError, TypeError, ValueError):
                 # Keep the history event valid while allowing metadata validation
-                # to reject an invalid or missing episode lastViewedAt value.
+                # to reject an invalid or missing lastViewedAt value.
                 viewed_at = int(NOW.timestamp())
             events.append(
                 Mock(
-                    ratingKey=positive_id_for_test(episode.ratingKey),
+                    ratingKey=positive_id_for_test(movie.ratingKey),
                     viewedAt=viewed_at,
                 )
             )
@@ -64,11 +63,10 @@ def plex_client(monkeypatch):
 
     def fetch_item(rating_key):
         rating_key = int(rating_key)
-        for episode in episodes:
-            if int(episode.ratingKey) == rating_key:
-                return episode
-        shows = [show, *getattr(server, "extra_shows", [])]
-        for item in shows:
+        for movie in movies:
+            if int(movie.ratingKey) == rating_key:
+                return movie
+        for item in getattr(server, "extra_movies", []):
             if int(item.ratingKey) == rating_key:
                 return item
         raise KeyError(rating_key)
@@ -77,12 +75,16 @@ def plex_client(monkeypatch):
     server.fetchItem.side_effect = fetch_item
     factory = Mock(return_value=server)
     monkeypatch.setattr("plexapi.server.PlexServer", factory)
-    return server, episodes, show, factory
+    return server, movies, factory
+
+
+def keep_genre(movie):
+    return type(movie.genres[0])(movie._server, ET.fromstring('<Genre tag="Keep" />'), parent=movie)
 
 
 def test_plex_xml_fixture_uses_scoped_history(env, plex_client):
-    server, _, _, factory = plex_client
-    assert runner.discover_plex(env, 2) == {99: {101, 102}}
+    server, _, factory = plex_client
+    assert runner.discover_plex(env, 2) == {99, 100}
     factory.assert_called_once_with("https://plex.invalid", "fixture-token", timeout=30)
     server.history.assert_called_once_with(librarySectionID=2)
     server.library.section.return_value.search.assert_not_called()
@@ -92,62 +94,43 @@ def test_plex_xml_fixture_uses_scoped_history(env, plex_client):
     "age,qualifies",
     [(timedelta(days=2, seconds=1), True), (timedelta(days=2), False), (timedelta(days=1), False)],
 )
-def test_plex_retention_uses_episode_timestamp(env, plex_client, age, qualifies):
-    _, episodes, _, _ = plex_client
-    episodes[0]._data.set("lastViewedAt", str(int((NOW - age).timestamp())))
+def test_plex_retention_uses_movie_timestamp(env, plex_client, age, qualifies):
+    _, movies, _ = plex_client
+    movies[0]._data.set("lastViewedAt", str(int((NOW - age).timestamp())))
     eligible = runner.discover_plex(env, 2)
-    assert (101 in eligible.get(99, set())) is qualifies
+    assert (99 in eligible) is qualifies
 
 
-def test_plex_unauthorized_recent_episode_reports_authorization_not_retention(
-    env, plex_client
-):
-    _, episodes, show, _ = plex_client
-    show.genres = []
-    episodes[0]._data.set(
-        "lastViewedAt", str(int((NOW - timedelta(days=1)).timestamp()))
-    )
+def test_plex_unauthorized_recent_movie_reports_authorization_not_retention(env, plex_client):
+    _, movies, _ = plex_client
+    movies[0].genres = []
+    movies[0]._data.set("lastViewedAt", str(int((NOW - timedelta(days=1)).timestamp())))
 
     eligible = runner.discover_plex(env, 2)
 
-    assert 101 not in eligible.get(99, set())
-    assert (
-        "Plex series 99, episode 101 retained: authorization policy."
-        in eligible.exclusions
-    )
+    assert 99 not in eligible
+    assert "Plex movie 99 retained: authorization policy." in eligible.exclusions
     assert not any("inside retention" in reason for reason in eligible.exclusions)
 
 
-def test_plex_authorized_recent_episode_still_reports_retention(
-    env, plex_client
-):
-    _, episodes, show, _ = plex_client
-    show.genres = []
-    episodes[0]._data.set(
-        "lastViewedAt", str(int((NOW - timedelta(days=1)).timestamp()))
-    )
+def test_plex_authorized_recent_movie_still_reports_retention(env, plex_client):
+    _, movies, _ = plex_client
+    movies[0].genres = []
+    movies[0]._data.set("lastViewedAt", str(int((NOW - timedelta(days=1)).timestamp())))
 
-    eligible = runner.discover_plex(env, 2, sonarr_tags={99: {"delete"}})
+    eligible = runner.discover_plex(env, 2, radarr_tags={99: {"delete"}})
 
-    assert 101 not in eligible.get(99, set())
-    assert (
-        "Plex series Fixture Show, Episode One retained: inside retention."
-        in eligible.exclusions
-    )
+    assert 99 not in eligible
+    assert "Plex movie Fixture Movie (2020) retained: inside retention." in eligible.exclusions
 
 
-def test_plex_retention_warning_uses_show_and_episode_titles(env, plex_client):
-    _, episodes, show, _ = plex_client
-    episodes[0]._data.set(
-        "lastViewedAt", str(int((NOW - timedelta(days=1)).timestamp()))
-    )
+def test_plex_retention_warning_uses_movie_title(env, plex_client):
+    _, movies, _ = plex_client
+    movies[0]._data.set("lastViewedAt", str(int((NOW - timedelta(days=1)).timestamp())))
 
     eligible = runner.discover_plex(env, 2)
 
-    assert (
-        "Plex series Fixture Show, Episode One retained: inside retention."
-        in eligible.exclusions
-    )
+    assert "Plex movie Fixture Movie (2020) retained: inside retention." in eligible.exclusions
 
 
 @pytest.mark.parametrize(
@@ -156,141 +139,124 @@ def test_plex_retention_warning_uses_show_and_episode_titles(env, plex_client):
 def test_plex_history_is_authoritative_over_view_count_and_offset(
     env, plex_client, attribute, value
 ):
-    _, episodes, _, _ = plex_client
-    episodes[0]._data.set(attribute, value)
-    episodes[0]._loadData(episodes[0]._data)
+    _, movies, _ = plex_client
+    movies[0]._data.set(attribute, value)
+    movies[0]._loadData(movies[0]._data)
     eligible = runner.discover_plex(env, 2)
     if attribute == "lastViewedAt":
         # The fixture history method uses NOW when lastViewedAt is invalid,
         # so this event is still within the retention period.
-        assert 101 not in eligible.get(99, set())
+        assert 99 not in eligible
     else:
         # Plex returned a history event. Do not impose a second completion test.
-        assert 101 in eligible.get(99, set())
+        assert 99 in eligible
 
 
 def test_plex_keep_genre_wins_even_with_delete(env, plex_client):
-    _, _, show, _ = plex_client
-    show.genres.append(
-        type(show.genres[0])(show._server, ET.fromstring('<Genre tag="Keep" />'), parent=show)
-    )
-    assert not runner.discover_plex(env, 2)
+    _, movies, _ = plex_client
+    movies[0].genres.append(keep_genre(movies[0]))
+    assert 99 not in runner.discover_plex(env, 2)
 
 
 def test_plex_opt_in_and_opt_out_genre_policy(env, plex_client):
-    _, _, show, _ = plex_client
-    show.genres = []
+    _, movies, _ = plex_client
+    for movie in movies:
+        movie.genres = []
     assert not runner.discover_plex(env, 2)
     env["DEFAULT_DELETE"] = "true"
-    assert runner.discover_plex(env, 2) == {99: {101, 102}}
+    assert runner.discover_plex(env, 2) == {99, 100}
 
 
-def test_plex_sonarr_delete_tag_authorizes_show(env, plex_client):
-    _, _, show, _ = plex_client
-    show.genres = []
-    assert runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}
-    ) == {99: {101, 102}}
+def test_plex_radarr_delete_tag_authorizes_movie(env, plex_client):
+    _, movies, _ = plex_client
+    for movie in movies:
+        movie.genres = []
+    assert runner.discover_plex(env, 2, radarr_tags={99: {"delete"}}) == {99}
 
 
-def test_plex_sonarr_keep_tag_overrides_delete_genre(env, plex_client):
-    _, _, show, _ = plex_client
-    assert runner.discover_plex(
-        env, 2, sonarr_tags={99: {"keep"}}
-    ) == {}
+def test_plex_radarr_keep_tag_overrides_delete_genre(env, plex_client):
+    _, _, _ = plex_client
+    assert 99 not in runner.discover_plex(env, 2, radarr_tags={99: {"keep"}})
 
 
-def test_plex_keep_genre_overrides_sonarr_delete_tag(env, plex_client):
-    _, _, show, _ = plex_client
-    show.genres.append(
-        type(show.genres[0])(show._server, ET.fromstring('<Genre tag="Keep" />'), parent=show)
-    )
-    assert runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}
-    ) == {}
+def test_plex_keep_genre_overrides_radarr_delete_tag(env, plex_client):
+    _, movies, _ = plex_client
+    movies[0].genres.append(keep_genre(movies[0]))
+    assert 99 not in runner.discover_plex(env, 2, radarr_tags={99: {"delete"}})
 
 
-def test_plex_default_delete_still_respects_sonarr_keep(env, plex_client):
-    _, _, show, _ = plex_client
-    show.genres = []
+def test_plex_default_delete_still_respects_radarr_keep(env, plex_client):
+    _, movies, _ = plex_client
+    for movie in movies:
+        movie.genres = []
     env["DEFAULT_DELETE"] = "true"
-    assert runner.discover_plex(
-        env, 2, sonarr_tags={99: {"keep"}}
-    ) == {}
+    assert 99 not in runner.discover_plex(env, 2, radarr_tags={99: {"keep"}})
 
 
-def test_plex_pending_history_metadata_is_cached_between_previews(
-    env, plex_client
-):
-    server, _, show, _ = plex_client
-    show.genres = []
+def test_plex_pending_history_metadata_is_cached_between_previews(env, plex_client):
+    server, movies, _ = plex_client
+    for movie in movies:
+        movie.genres = []
 
-    assert runner.discover_plex(env, 2) == {}
+    assert runner.discover_plex(env, 2) == set()
     first_fetches = server.fetchItem.call_count
     state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
-    assert all("series_tvdb" in item for item in state["pending"].values())
-    assert first_fetches == 3
+    assert all("tmdb" in item for item in state["pending"].values())
+    assert first_fetches == 2
 
-    assert runner.discover_plex(env, 2) == {}
-    # Episode identity is cached; only the show-level genres are refreshed.
-    assert server.fetchItem.call_count == first_fetches + 1
+    assert runner.discover_plex(env, 2) == set()
+    # Movie identity is cached; genres are refreshed once per candidate.
+    assert server.fetchItem.call_count == first_fetches + 2
 
 
-def test_plex_sonarr_delete_tag_authorizes_cached_pending_history(
-    env, plex_client
-):
-    server, _, show, _ = plex_client
-    show.genres = []
-    assert runner.discover_plex(env, 2) == {}
+def test_plex_radarr_delete_tag_authorizes_cached_pending_history(env, plex_client):
+    server, movies, _ = plex_client
+    for movie in movies:
+        movie.genres = []
+    assert runner.discover_plex(env, 2) == set()
 
-    eligible = runner.discover_plex(env, 2, sonarr_tags={99: {"delete"}})
-    assert eligible == {99: {101, 102}}
+    eligible = runner.discover_plex(env, 2, radarr_tags={99: {"delete"}})
+    assert eligible == {99}
     assert server.library.section.return_value.search.call_count == 0
 
 
-def test_plex_genre_refresh_authorizes_cached_history_without_episode_refetch(
-    env, plex_client
-):
-    server, _, show, _ = plex_client
-    delete_genre = show.genres[0]
-    show.genres = []
-    assert runner.discover_plex(env, 2) == {}
+def test_plex_genre_refresh_authorizes_cached_history(env, plex_client):
+    server, movies, _ = plex_client
+    delete_genres = [movie.genres[0] for movie in movies]
+    for movie in movies:
+        movie.genres = []
+    assert runner.discover_plex(env, 2) == set()
     first_fetches = server.fetchItem.call_count
 
-    show.genres = [delete_genre]
-    assert runner.discover_plex(env, 2) == {99: {101, 102}}
-    assert server.fetchItem.call_count == first_fetches + 1
+    movies[0].genres = [delete_genres[0]]
+    assert runner.discover_plex(env, 2) == {99}
+    assert server.fetchItem.call_count == first_fetches + 2
 
 
-def test_plex_genre_refresh_keep_overrides_cached_delete_authorization(
-    env, plex_client
-):
-    server, _, show, _ = plex_client
-    assert runner.discover_plex(env, 2) == {99: {101, 102}}
-    keep_genre = type(show.genres[0])(
-        show._server, ET.fromstring('<Genre tag="Keep" />'), parent=show
-    )
-    show.genres.append(keep_genre)
+def test_plex_genre_refresh_keep_overrides_cached_delete_authorization(env, plex_client):
+    _, movies, _ = plex_client
+    assert runner.discover_plex(env, 2) == {99, 100}
+    movies[0].genres.append(keep_genre(movies[0]))
 
-    assert runner.discover_plex(env, 2) == {}
+    assert 99 not in runner.discover_plex(env, 2)
 
 
 def test_plex_rewatch_resets_pending_grace_period(env, plex_client):
-    server, episodes, _, _ = plex_client
-    assert runner.discover_plex(env, 2) == {99: {101, 102}}
+    _, movies, _ = plex_client
+    assert runner.discover_plex(env, 2) == {99, 100}
 
     rewatched_at = int(NOW.timestamp())
-    episodes[0]._data.set("lastViewedAt", str(rewatched_at))
-    episodes[0]._loadData(episodes[0]._data)
+    movies[0]._data.set("lastViewedAt", str(rewatched_at))
+    movies[0]._loadData(movies[0]._data)
 
     eligible = runner.discover_plex(env, 2)
-    assert eligible == {99: {102}}
+    assert eligible == {100}
     state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
     assert state["pending"]["1"]["viewed_at"] == rewatched_at
 
 
 def test_plex_history_batch_does_not_advance_on_metadata_failure(env, plex_client):
-    server, _, _, _ = plex_client
+    server, _, _ = plex_client
     server.fetchItem.side_effect = RuntimeError("fixture metadata failure")
 
     with pytest.raises(RuntimeError):
@@ -300,82 +266,64 @@ def test_plex_history_batch_does_not_advance_on_metadata_failure(env, plex_clien
 
 
 def test_plex_history_deduplicates_repeated_rating_keys(env, plex_client):
-    server, episodes, _, _ = plex_client
+    server, movies, _ = plex_client
     server.history.side_effect = lambda **kwargs: [
-        Mock(ratingKey=1, viewedAt=int(episodes[0]._data.attrib["lastViewedAt"])),
-        Mock(ratingKey=1, viewedAt=int(episodes[0]._data.attrib["lastViewedAt"])),
-        Mock(ratingKey=2, viewedAt=int(episodes[1]._data.attrib["lastViewedAt"])),
+        Mock(ratingKey=1, viewedAt=int(movies[0]._data.attrib["lastViewedAt"])),
+        Mock(ratingKey=1, viewedAt=int(movies[0]._data.attrib["lastViewedAt"])),
+        Mock(ratingKey=2, viewedAt=int(movies[1]._data.attrib["lastViewedAt"])),
     ]
-    assert runner.discover_plex(env, 2) == {99: {101, 102}}
-
-
-def test_plex_history_does_not_scan_for_unwatched_duplicate_series(
-    env, plex_client, monkeypatch
-):
-    from plexapi.video import Show
-
-    server, episodes, show, _ = plex_client
-    duplicate_data = deepcopy(show._data)
-    duplicate_data.set("ratingKey", "6")
-    duplicate = Show(show._server, duplicate_data, initpath=duplicate_data.get("key"))
-    duplicate._initpath = duplicate._details_key
-    server.extra_shows = [duplicate]
-    monkeypatch.setattr(episodes[1], "show", lambda: duplicate)
-    assert runner.discover_plex(env, 2) == {99: {101, 102}}
-    server.library.section.return_value.search.assert_not_called()
+    assert runner.discover_plex(env, 2) == {99, 100}
 
 
 def test_plex_ambiguous_guid_is_retained(env, plex_client):
-    _, episodes, _, _ = plex_client
-    episodes[0].guids.append(
-        type(episodes[0].guids[0])(episodes[0]._server, ET.fromstring('<Guid id="tvdb://999" />'))
+    _, movies, _ = plex_client
+    movies[0].guids.append(
+        type(movies[0].guids[0])(movies[0]._server, ET.fromstring('<Guid id="tmdb://999" />'))
     )
-    sonarr = _missing_guid_sonarr()
-    assert runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
-    ) == {99: {102}}
-    sonarr.get_series.assert_not_called()
+    radarr = _keyless_radarr()
+    assert runner.discover_plex(env, 2, radarr_tags={99: {"delete"}}, radarr_client=radarr) == {100}
+    radarr.get_movie.assert_not_called()
 
 
-def test_sonarr_series_tags_maps_delete_and_keep_case_insensitively():
+def test_radarr_movie_tags_maps_delete_and_keep_case_insensitively():
     client = Mock()
     client.get_tag.return_value = [
         {"id": 4, "label": "Delete"},
         {"id": 5, "label": "KEEP"},
         {"id": 3, "label": "HD-1080p"},
     ]
-    client.get_series.return_value = [
-        {"tvdbId": 99, "tags": [4, 5, 3]},
-        {"tvdbId": 100, "tags": [3]},
+    client.get_movie.return_value = [
+        {"tmdbId": 99, "tags": [4, 5, 3]},
+        {"tmdbId": 100, "tags": [3]},
     ]
 
-    assert runner.sonarr_series_tags(client) == {
+    assert runner.radarr_movie_tags(client) == {
         99: {"delete", "keep"},
         100: set(),
     }
 
 
-def test_sonarr_series_tags_allows_missing_keep_tag():
+def test_radarr_movie_tags_allows_missing_keep_tag():
     client = Mock()
     client.get_tag.return_value = [{"id": 4, "label": "Delete"}]
-    client.get_series.return_value = [{"tvdbId": 99, "tags": [4]}]
+    client.get_movie.return_value = [{"tmdbId": 99, "tags": [4]}]
 
-    assert runner.sonarr_series_tags(client) == {99: {"delete"}}
+    assert runner.radarr_movie_tags(client) == {99: {"delete"}}
 
 
-def test_sonarr_series_tags_excludes_duplicate_tvdb_ids():
+def test_radarr_movie_tags_excludes_duplicate_tmdb_ids():
     client = Mock()
     client.get_tag.return_value = [{"id": 4, "label": "Delete"}]
-    client.get_series.return_value = [
-        {"tvdbId": 99, "tags": [4]},
-        {"tvdbId": 99, "tags": []},
-        {"tvdbId": 100, "tags": [4]},
+    client.get_movie.return_value = [
+        {"tmdbId": 99, "tags": [4]},
+        {"tmdbId": 99, "tags": []},
+        {"tmdbId": 100, "tags": [4]},
     ]
 
-    assert runner.sonarr_series_tags(client) == {100: {"delete"}}
+    assert runner.radarr_movie_tags(client) == {100: {"delete"}}
 
 
-def test_sonarr_series_tags_rejects_duplicate_tag_labels():
+def test_radarr_movie_tags_rejects_duplicate_tag_labels():
     client = Mock()
     client.get_tag.return_value = [
         {"id": 4, "label": "Delete"},
@@ -383,7 +331,7 @@ def test_sonarr_series_tags_rejects_duplicate_tag_labels():
     ]
 
     with pytest.raises(runner.CleanupError):
-        runner.sonarr_series_tags(client)
+        runner.radarr_movie_tags(client)
 
 
 def jellyfin_client(monkeypatch, data_by_user):
@@ -393,86 +341,77 @@ def jellyfin_client(monkeypatch, data_by_user):
     def get(path, params):
         user = path.split("/")[1]
         data = data_by_user[user]
-        return deepcopy(data["series" if params["IncludeItemTypes"] == "Series" else "episodes"])
+        assert params["IncludeItemTypes"] == "Movie"
+        return deepcopy(data["movies"])
 
     client.jellyfin._get.side_effect = get
     monkeypatch.setattr("jellyfin_apiclient_python.JellyfinClient", Mock(return_value=client))
     return client
 
 
+def radarr_mock(radarr_data):
+    client = Mock()
+    movies = deepcopy(radarr_data["movies"])
+    files = deepcopy(radarr_data["files"])
+
+    def get_movie(id_=None, tmdb=False):
+        if tmdb:
+            return deepcopy([movie for movie in movies if movie["tmdbId"] == id_])
+        if id_ is not None:
+            return deepcopy(next((movie for movie in movies if movie["id"] == id_), {}))
+        return deepcopy(movies)
+
+    def update_movie(data):
+        movie = next((item for item in movies if item["id"] == data.get("id")), None)
+        if movie is None:
+            return {}
+        movie.update(deepcopy(data))
+        return deepcopy(movie)
+
+    def get_movie_file(file_id):
+        return deepcopy(next((item for item in files if item["id"] == file_id), {}))
+
+    client.get_movie.side_effect = get_movie
+    client.upd_movie.side_effect = update_movie
+    client.get_movie_file.side_effect = get_movie_file
+    client.del_movie_file.return_value = None
+    client.get_tag.return_value = deepcopy(radarr_data["tags"])
+    return client, movies, files
+
+
 @pytest.fixture
-def fallback_library(env, client, sonarr_data, jellyfin_data, monkeypatch):
+def fallback_library(env, radarr_data, jellyfin_data, monkeypatch):
     env["MEDIA_SERVICE"] = "jellyfin"
-    show = jellyfin_data["series"]["Items"][0]
-    show.update(Path="/jellyfin/Fixture", Name="Fixture")
-    show["ProviderIds"]["Imdb"] = "tt1234567"
-    series = sonarr_data["series"][0]
-    series.update(path="/sonarr/Fixture", imdbId="tt1234567")
-    client.get_series.side_effect = lambda **kwargs: deepcopy(sonarr_data["series"])
-    files = []
-    for number, (episode, sonarr_episode) in enumerate(
-        zip(jellyfin_data["episodes"]["Items"], sonarr_data["episodes"]), 1
-    ):
-        relative = f"Season 1/Fixture S01E{number:02}.mkv"
-        path = f"/jellyfin/Fixture/{relative}"
-        episode.update(
-            Name=f"Episode {number}",
-            ParentIndexNumber=1,
-            IndexNumber=number,
-            Path=path,
-            MediaSources=[{"Path": path, "Size": 1000, "IsRemote": False}],
-        )
-        sonarr_episode.update(seasonNumber=1, episodeNumber=number, episodeFileId=9 + number)
-        files.append(
+    client, movies, files = radarr_mock(radarr_data)
+    movie = jellyfin_data["movies"]["Items"][0]
+    movie["ProviderIds"].pop("Tmdb", None)
+    movie["ProviderIds"]["Imdb"] = "tt0000099"
+    movie.update(
+        Path="/jellyfin/Fixture Movie (2020)/fixture.mkv",
+        MediaSources=[
             {
-                **sonarr_data["file"],
-                "id": 9 + number,
-                "path": f"/sonarr/Fixture/{relative}",
-                "relativePath": relative,
+                "Path": "/jellyfin/Fixture Movie (2020)/fixture.mkv",
+                "Size": 1000,
+                "IsRemote": False,
             }
-        )
-
-    jellyfin_data["episodes"]["Items"][0]["ProviderIds"].pop("Tvdb", None)
-
-
-    def get_episode(id_, series=False):
-        if series:
-            return deepcopy(sonarr_data["episodes"])
-        return deepcopy(
-            next((item for item in sonarr_data["episodes"] if item["id"] == id_), {})
-        )
-
-    def update_episode(id_, payload):
-        item = next(item for item in sonarr_data["episodes"] if item["id"] == id_)
-        item.update(payload)
-        return {"id": id_, **payload}
-
-    client.get_episode.side_effect = get_episode
-    client.upd_episode.side_effect = update_episode
-    client.get_episode_file.side_effect = lambda id_, series=False: (
-        deepcopy(files) if series else deepcopy(next(f for f in files if f["id"] == id_))
+        ],
     )
     jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data})
-    return jellyfin_data, sonarr_data, files
+    return jellyfin_data, movies, files, client
 
 
-@pytest.mark.parametrize("missing", ["episode", "series", "both"])
 def test_jellyfin_fallback_preview_matches_files_across_container_roots(
-    env, client, fallback_library, capsys, missing
+    env, fallback_library, capsys
 ):
-    data, _, _ = fallback_library
-    if missing in {"series", "both"}:
-        data["series"]["Items"][0]["ProviderIds"].pop("Tvdb")
-    if missing == "series":
-        data["episodes"]["Items"][0]["ProviderIds"]["Tvdb"] = "101"
+    _, _, _, client = fallback_library
     assert runner.main(["--json"], env=env, client_factory=lambda *args: client) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["planned_files"] == 2
     assert {r["file_id"] for r in report["results"]} == {10, 11}
     assert all(r["status"] == "preview" for r in report["results"])
     assert not report["exclusions"]
-    client.upd_episode.assert_not_called()
-    client.del_episode_file.assert_not_called()
+    client.upd_movie.assert_not_called()
+    client.del_movie_file.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -480,152 +419,125 @@ def test_jellyfin_fallback_preview_matches_files_across_container_roots(
     [
         "size",
         "path",
-        "number",
-        "range",
-        "series-duplicate",
-        "episode-duplicate",
-        "file-duplicate",
-        "shared-file",
-        "conflicting-id",
+        "imdb-duplicate",
+        "file-size",
+        "missing-imdb",
+        "conflicting-imdb",
     ],
 )
 def test_jellyfin_fallback_refuses_incomplete_or_ambiguous_identity(
-    env, client, fallback_library, capsys, problem
+    env, fallback_library, capsys, problem
 ):
-    data, sonarr, files = fallback_library
-    episode = data["episodes"]["Items"][0]
-    data["episodes"]["Items"][1]["UserData"]["Played"] = False
+    data, radarr_movies, files, client = fallback_library
+    movie = data["movies"]["Items"][0]
+    data["movies"]["Items"][1]["UserData"]["Played"] = False
     if problem == "size":
-        episode["MediaSources"][0]["Size"] += 1
+        movie["MediaSources"][0]["Size"] += 1
     elif problem == "path":
-        episode["Path"] = episode["MediaSources"][0]["Path"] = "/jellyfin/Fixture/other.mkv"
-    elif problem == "number":
-        episode["IndexNumber"] = 2
-    elif problem == "range":
-        episode["IndexNumberEnd"] = 2
-    elif problem == "series-duplicate":
-        sonarr["series"].append({**sonarr["series"][0], "id": 6})
-    elif problem == "episode-duplicate":
-        sonarr["episodes"].append({**sonarr["episodes"][0], "id": 3, "tvdbId": 103})
-    elif problem == "file-duplicate":
-        files.append({**files[0], "id": 12})
-    elif problem == "shared-file":
-        sonarr["episodes"][1]["episodeFileId"] = 10
+        movie["Path"] = movie["MediaSources"][0]["Path"] = "/jellyfin/other.mkv"
+    elif problem == "imdb-duplicate":
+        radarr_movies.append({**radarr_movies[0], "id": 6})
+    elif problem == "file-size":
+        files[0]["size"] += 1
+    elif problem == "missing-imdb":
+        movie["ProviderIds"].pop("Imdb", None)
     else:
-        data["series"]["Items"][0]["ProviderIds"].pop("Tvdb")
-        episode["ProviderIds"]["Tvdb"] = "999"
+        movie["ProviderIds"]["Imdb"] = "tt9999999"
     assert runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["planned_files"] == 0
     assert report["results"] == []
-    client.upd_episode.assert_not_called()
-    client.del_episode_file.assert_not_called()
+    client.upd_movie.assert_not_called()
+    client.del_movie_file.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "duplicate_identity",
-    ["missing-id", "tvdb", "conflicting-number", "conflicting-id", "incomplete-source"],
-)
-def test_jellyfin_fallback_unwatched_duplicate_blocks_deletion(
-    env, client, fallback_library, capsys, duplicate_identity
-):
-    data, _, _ = fallback_library
-    data["episodes"]["Items"][1]["UserData"]["Played"] = False
-    duplicate = deepcopy(data["episodes"]["Items"][0])
+def test_jellyfin_fallback_unwatched_duplicate_blocks_deletion(env, fallback_library, capsys):
+    data, _, _, client = fallback_library
+    data["movies"]["Items"][1]["UserData"]["Played"] = False
+    duplicate = deepcopy(data["movies"]["Items"][0])
     duplicate["Id"] = "duplicate-item"
     duplicate["UserData"]["Played"] = False
-    if duplicate_identity == "tvdb":
-        duplicate["ProviderIds"]["Tvdb"] = "101"
-    elif duplicate_identity == "conflicting-number":
-        duplicate["IndexNumber"] = 2
-    elif duplicate_identity == "conflicting-id":
-        duplicate["ProviderIds"]["Tvdb"] = "999"
-    elif duplicate_identity == "incomplete-source":
-        duplicate.pop("MediaSources")
-    data["episodes"]["Items"].append(duplicate)
-    data["episodes"]["TotalRecordCount"] = 3
+    data["movies"]["Items"].append(duplicate)
+    data["movies"]["TotalRecordCount"] = 3
     assert runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["planned_files"] == 0
     assert any("duplicate" in reason for reason in report["exclusions"])
-    client.upd_episode.assert_not_called()
-    client.del_episode_file.assert_not_called()
+    client.upd_movie.assert_not_called()
+    client.del_movie_file.assert_not_called()
 
 
-@pytest.mark.parametrize("second_state", ["watched", "unwatched", "conflicting-series"])
+@pytest.mark.parametrize("second_state", ["watched", "unwatched", "missing"])
 def test_jellyfin_fallback_all_selected_requires_every_user(
-    env, client, fallback_library, monkeypatch, capsys, second_state
+    env, fallback_library, monkeypatch, capsys, second_state
 ):
-    data, _, _ = fallback_library
-    data["series"]["Items"][0]["ProviderIds"].pop("Tvdb")
-    data["episodes"]["Items"][1]["UserData"]["Played"] = False
+    data, _, _, client = fallback_library
+    data["movies"]["Items"][1]["UserData"]["Played"] = False
     second = deepcopy(data)
-    second["episodes"]["Items"][0]["UserData"]["Played"] = second_state != "unwatched"
-    if second_state == "conflicting-series":
-        second["series"]["Items"][0]["ProviderIds"]["Imdb"] = "tt7654321"
+    second["movies"]["Items"][0]["UserData"]["Played"] = second_state != "unwatched"
+    if second_state == "missing":
+        second["movies"]["Items"].pop(0)
+        second["movies"]["TotalRecordCount"] = 1
     env.pop("JELLYFIN_USER_ID")
     env.update(WATCH_POLICY="all-selected", JELLYFIN_USER_IDS=f"{'a' * 32},{'b' * 32}")
     jellyfin_client(monkeypatch, {"a" * 32: data, "b" * 32: second})
     assert runner.main(["--json"], env=env, client_factory=lambda *args: client) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["planned_files"] == int(second_state == "watched")
-    client.upd_episode.assert_not_called()
-    client.del_episode_file.assert_not_called()
+    client.upd_movie.assert_not_called()
+    client.del_movie_file.assert_not_called()
 
 
 @pytest.mark.parametrize("when", ["before-unmonitor", "before-delete"])
 def test_jellyfin_fallback_revalidates_file_evidence_before_each_mutation(
-    env, client, fallback_library, capsys, when
+    env, fallback_library, capsys, when
 ):
-    data, _, _ = fallback_library
-    episode = data["episodes"]["Items"][0]
-    data["episodes"]["Items"][1]["UserData"]["Played"] = False
+    data, _, _, client = fallback_library
+    movie = data["movies"]["Items"][0]
+    data["movies"]["Items"][1]["UserData"]["Played"] = False
     if when == "before-unmonitor":
-        original_get = client.get_episode_file.side_effect
+        original_get = client.get_movie_file.side_effect
 
-        def get_file(id_, series=False):
-            result = original_get(id_, series=series)
-            if not series:
-                episode["MediaSources"][0]["Size"] += 1
+        def get_file(file_id):
+            result = original_get(file_id)
+            movie["MediaSources"][0]["Size"] += 1
             return result
 
-        client.get_episode_file.side_effect = get_file
-
+        client.get_movie_file.side_effect = get_file
     else:
-        original_update = client.upd_episode.side_effect
+        original_update = client.upd_movie.side_effect
 
-        def update(id_, payload):
-            episode["MediaSources"][0]["Size"] += 1
-            return original_update(id_, payload)
+        def update(data):
+            movie["MediaSources"][0]["Size"] += 1
+            return original_update(data)
 
-        client.upd_episode.side_effect = update
+        client.upd_movie.side_effect = update
 
     assert runner.main(["--json", "--apply"], env=env, client_factory=lambda *args: client) == 1
     report = json.loads(capsys.readouterr().out)
-    assert report["results"][0]["status"] == (
-        "blocked" if when == "before-unmonitor" else "unconfirmed"
-    )
-    client.del_episode_file.assert_not_called()
+    result = report["results"][0]
+    assert result["status"] == ("blocked" if when == "before-unmonitor" else "unconfirmed")
+    client.del_movie_file.assert_not_called()
     if when == "before-unmonitor":
-        client.upd_episode.assert_not_called()
+        client.upd_movie.assert_not_called()
     else:
-        assert report["results"][0]["unmonitor_calls_confirmed"] == 1
+        assert result["unmonitor_calls_confirmed"] == 1
 
 
 def test_jellyfin_fixture_and_user_specific_query(env, jellyfin_data, monkeypatch):
     client = jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data})
-    assert runner.discover_jellyfin(env, 2) == {99: {101, 102}}
+    assert runner.discover_jellyfin(env, 2) == {99, 100}
     for call in client.jellyfin._get.call_args_list:
         assert call.args[0] == f"Users/{'a' * 32}/Items"
         assert call.kwargs["params"]["EnableUserData"] == "true"
     client.http.stop_session.assert_called_once()
-    episode = jellyfin_data["episodes"]["Items"][0]
-    episode.update(Name="Pilot", ParentIndexNumber=2, IndexNumber=1, SeriesName="Fixture Show")
-    episode["ProviderIds"].pop("Tvdb")
+    movie = jellyfin_data["movies"]["Items"][0]
+    movie.update(Name="Fixture Movie", ProductionYear=2020)
+    movie["ProviderIds"].pop("Tmdb")
     eligible = runner.discover_jellyfin(env, 2)
-    assert eligible == {99: {102}}
+    assert eligible == {100}
     assert any(
-        "'Pilot (S02E01)'" in reason and "missing episode TVDB identifier" in reason
+        "'Fixture Movie (2020)'" in reason and "missing movie TMDB identifier" in reason
         for reason in eligible.exclusions
     )
 
@@ -646,103 +558,82 @@ def test_jellyfin_fixture_and_user_specific_query(env, jellyfin_data, monkeypatc
     ],
 )
 def test_jellyfin_conservative_watch_metadata(env, jellyfin_data, monkeypatch, field, value):
-    jellyfin_data["episodes"]["Items"][0]["UserData"][field] = value
+    jellyfin_data["movies"]["Items"][0]["UserData"][field] = value
     jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data})
-    assert runner.discover_jellyfin(env, 2) == {99: {102}}
-    jellyfin_data["episodes"]["Items"][0]["ProviderIds"].pop("Tvdb")
+    assert runner.discover_jellyfin(env, 2) == {100}
+    jellyfin_data["movies"]["Items"][0]["ProviderIds"].pop("Tmdb")
     eligible = runner.discover_jellyfin(env, 2)
-    assert eligible == {99: {102}}
-    assert not any("missing episode TVDB identifier" in reason for reason in eligible.exclusions)
+    assert eligible == {100}
+    assert not any("missing movie TMDB identifier" in reason for reason in eligible.exclusions)
 
 
 @pytest.mark.parametrize("watched", [False, True])
-@pytest.mark.parametrize(
-    "problem", ["missing-episode-id", "missing-series-id", "duplicate-series", "duplicate-episode"]
-)
-def test_jellyfin_activity_warns_only_for_watch_eligible_episodes(
+@pytest.mark.parametrize("problem", ["missing-tmdb", "duplicate-tmdb"])
+def test_jellyfin_activity_warns_only_for_watch_eligible_movies(
     env, client, jellyfin_data, monkeypatch, capsys, watched, problem
 ):
     env["MEDIA_SERVICE"] = "jellyfin"
-    for episode in jellyfin_data["episodes"]["Items"]:
-        episode["UserData"]["Played"] = watched
-    if problem == "missing-episode-id":
-        jellyfin_data["episodes"]["Items"][0]["ProviderIds"].pop("Tvdb")
-        warning = "missing episode TVDB identifier"
-    elif problem == "missing-series-id":
-        jellyfin_data["series"]["Items"][0]["ProviderIds"].pop("Tvdb")
-        warning = "no series TVDB mapping"
-    elif problem == "duplicate-series":
-        duplicate = deepcopy(jellyfin_data["series"]["Items"][0])
-        duplicate["Id"] = "duplicate-series"
-        jellyfin_data["series"]["Items"].append(duplicate)
-        jellyfin_data["series"]["TotalRecordCount"] = 2
-        warning = "duplicate series TVDB mapping"
+    for movie in jellyfin_data["movies"]["Items"]:
+        movie["UserData"]["Played"] = watched
+    if problem == "missing-tmdb":
+        jellyfin_data["movies"]["Items"][0]["ProviderIds"].pop("Tmdb")
+        jellyfin_data["movies"]["Items"][0]["ProviderIds"].pop("Imdb", None)
+        warning = "missing movie TMDB identifier"
     else:
-        duplicate = deepcopy(jellyfin_data["episodes"]["Items"][0])
-        duplicate["Id"] = "duplicate-episode"
-        jellyfin_data["episodes"]["Items"].append(duplicate)
-        jellyfin_data["episodes"]["TotalRecordCount"] = 3
-        warning = "duplicate TVDB mapping"
+        duplicate = deepcopy(jellyfin_data["movies"]["Items"][0])
+        duplicate["Id"] = "duplicate-movie"
+        jellyfin_data["movies"]["Items"].append(duplicate)
+        jellyfin_data["movies"]["TotalRecordCount"] = 3
+        warning = "duplicate TMDB mapping"
     jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data})
     assert runner.main([], env=env, client_factory=lambda *args: client) == 0
     for output in (capsys.readouterr().out, Path(env["LOG_FILE"]).read_text()):
         assert (warning in output) is watched
         assert ("[WARNING]" in output) is watched
-        assert "Dry run complete: 0 file(s)" in output
-    client.upd_episode.assert_not_called()
-    client.del_episode_file.assert_not_called()
+        assert "Dry run complete:" in output
+    client.upd_movie.assert_not_called()
+    client.del_movie_file.assert_not_called()
 
 
-def test_jellyfin_series_favourite_protects_every_episode(env, jellyfin_data, monkeypatch):
-    jellyfin_data["series"]["Items"][0]["UserData"]["IsFavorite"] = True
+def test_jellyfin_movie_favourite_protects_playback(env, jellyfin_data, monkeypatch):
+    jellyfin_data["movies"]["Items"][0]["UserData"]["IsFavorite"] = True
     jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data})
-    assert not runner.discover_jellyfin(env, 2)
+    assert 99 not in runner.discover_jellyfin(env, 2)
 
 
-def test_jellyfin_duplicate_tvdb_episode_mapping_is_retained(env, jellyfin_data, monkeypatch):
-    duplicate = deepcopy(jellyfin_data["episodes"]["Items"][0])
-    duplicate["Id"] = "duplicate-episode"
+def test_jellyfin_duplicate_tmdb_movie_mapping_is_retained(env, jellyfin_data, monkeypatch):
+    duplicate = deepcopy(jellyfin_data["movies"]["Items"][0])
+    duplicate["Id"] = "duplicate-movie"
     duplicate["UserData"]["Played"] = False
-    jellyfin_data["episodes"]["Items"].append(duplicate)
-    jellyfin_data["episodes"]["TotalRecordCount"] = 3
+    jellyfin_data["movies"]["Items"].append(duplicate)
+    jellyfin_data["movies"]["TotalRecordCount"] = 3
     jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data})
     eligible = runner.discover_jellyfin(env, 2)
-    assert eligible == {99: {102}}
-    assert any("duplicate TVDB mapping" in reason for reason in eligible.exclusions)
-
-
-def test_jellyfin_duplicate_series_mapping_is_retained(env, jellyfin_data, monkeypatch):
-    duplicate = deepcopy(jellyfin_data["series"]["Items"][0])
-    duplicate["Id"] = "duplicate-series"
-    jellyfin_data["series"]["Items"].append(duplicate)
-    jellyfin_data["series"]["TotalRecordCount"] = 2
-    jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data})
-    eligible = runner.discover_jellyfin(env, 2)
-    assert not eligible
-    assert any("duplicate series TVDB mapping" in reason for reason in eligible.exclusions)
+    assert eligible == {100}
+    assert any("duplicate TMDB mapping" in reason for reason in eligible.exclusions)
 
 
 @pytest.mark.parametrize("protected", ["unwatched", "favourite", "invisible"])
 def test_jellyfin_all_selected_requires_every_user(env, jellyfin_data, monkeypatch, protected):
     second = deepcopy(jellyfin_data)
     if protected == "unwatched":
-        second["episodes"]["Items"][0]["UserData"]["Played"] = False
+        second["movies"]["Items"][0]["UserData"]["Played"] = False
     elif protected == "favourite":
-        second["episodes"]["Items"][0]["UserData"]["IsFavorite"] = True
+        second["movies"]["Items"][0]["UserData"]["IsFavorite"] = True
     else:
-        second["episodes"]["Items"].pop(0)
-        second["episodes"]["TotalRecordCount"] = 1
+        second["movies"]["Items"].pop(0)
+        second["movies"]["TotalRecordCount"] = 1
     env.pop("JELLYFIN_USER_ID")
     env.update(WATCH_POLICY="all-selected", JELLYFIN_USER_IDS=f"{'a' * 32},{'b' * 32}")
     jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data, "b" * 32: second})
-    assert runner.discover_jellyfin(env, 2) == {99: {102}}
+    assert runner.discover_jellyfin(env, 2) == {100}
 
 
 def test_jellyfin_all_selected_happy_path(env, jellyfin_data, monkeypatch):
     env.pop("JELLYFIN_USER_ID")
     env.update(WATCH_POLICY="all-selected", JELLYFIN_USER_IDS=f"{'a' * 32},{'b' * 32}")
     jellyfin_client(monkeypatch, {"a" * 32: jellyfin_data, "b" * 32: jellyfin_data})
-    assert runner.discover_jellyfin(env, 2) == {99: {101, 102}}
+    assert runner.discover_jellyfin(env, 2) == {99, 100}
 
 
 @pytest.mark.parametrize(
@@ -808,64 +699,55 @@ def response(data, status=200):
     return result
 
 
-def test_sonarr_sdk_contract_applies_one_shared_file(monkeypatch, sonarr_data):
+def test_radarr_sdk_contract_applies_one_movie_file(monkeypatch, radarr_data):
     calls = []
-    episodes = deepcopy(sonarr_data["episodes"])
+    movies = deepcopy(radarr_data["movies"])
 
     def request(session, method, url, **kwargs):
         calls.append((method, url, kwargs))
         assert kwargs["timeout"] == (5, 30)
         assert kwargs["allow_redirects"] is False
 
-        if "series?tvdbId=99" in url:
-            return response(sonarr_data["series"])
+        if method == "GET" and url.endswith("/movie") and kwargs.get("params") == {"tmdbid": 99}:
+            return response([movies[0]])
 
-        if method == "GET" and url.endswith("/episode"):
-            assert kwargs["params"] == {"seriesId": 5}
-            return response(episodes)
+        if method == "GET" and url.endswith("/movie/5"):
+            return response(movies[0])
 
-        if method == "GET" and "/episode/" in url:
-            episode_id = int(url.rsplit("/", 1)[1])
-            episode = next(item for item in episodes if item["id"] == episode_id)
-            return response(episode)
+        if method == "GET" and url.endswith("/moviefile/10"):
+            return response(radarr_data["files"][0])
 
-        if method == "GET" and url.endswith("/episodefile/10"):
-            return response(sonarr_data["file"])
+        if method == "PUT" and url.endswith("/movie/5"):
+            movies[0].update(kwargs["json"])
+            return response(movies[0])
 
-        if method == "PUT" and "/episode/" in url:
-            episode_id = int(url.rsplit("/", 1)[1])
-            episode = next(item for item in episodes if item["id"] == episode_id)
-            episode.update(kwargs["json"])
-            return response(None, status=204)
-
-        if method == "DELETE" and url.endswith("/episodefile/10"):
+        if method == "DELETE" and url.endswith("/moviefile/10"):
             return response(None, status=204)
 
         raise AssertionError(f"Unexpected HTTP call: {method} {url}")
 
     monkeypatch.setattr(requests.Session, "request", request)
-    client = create_sonarr_client("https://sonarr.invalid", "fixture-key")
-    assert runner.sonarr_match(client, 99) == 5
-    plans, _ = plan_series(5, client.get_episode(5, series=True), {101, 102})
+    client = create_radarr_client("https://radarr.invalid", "fixture-key")
+    assert runner.radarr_match(client, 99) == 5
+    plans, _ = plan_movie(5, client.get_movie(5), 99)
     plans, _ = attach_file_metadata(client, plans)
     results = execute_plans(client, plans, apply=True, revalidate=lambda p: True)
 
     assert results[0]["status"] == "deleted"
     mutations = [(method, url) for method, url, _ in calls if method != "GET"]
     assert mutations == [
-        ("PUT", "https://sonarr.invalid/api/v3/episode/1"),
-        ("PUT", "https://sonarr.invalid/api/v3/episode/2"),
-        ("DELETE", "https://sonarr.invalid/api/v3/episodefile/10"),
+        ("PUT", "https://radarr.invalid/api/v3/movie/5"),
+        ("DELETE", "https://radarr.invalid/api/v3/moviefile/10"),
     ]
 
 
 @pytest.mark.parametrize("status", [202, 206, 302, 409, 429, 503, 504])
-def test_sonarr_unhandled_sdk_http_statuses_are_rejected(monkeypatch, status):
+def test_radarr_unhandled_sdk_http_statuses_are_rejected(monkeypatch, status):
     transport = Mock(return_value=response({}, status=status))
     monkeypatch.setattr(requests.Session, "request", transport)
-    client = create_sonarr_client("https://sonarr.invalid", "fixture-key")
+    client = create_radarr_client("https://radarr.invalid", "fixture-key")
     with pytest.raises(requests.HTTPError):
-        client.del_episode_file(10)
+        client.del_movie_file(10)
     assert transport.call_count == 1
     assert client.session.get_adapter("https://").max_retries.total == 0
 
@@ -881,252 +763,144 @@ def test_jellyfin_sdk_user_page_contract(monkeypatch, jellyfin_data):
             "http.timeout": 30,
         }
     )
-    transport = Mock(return_value=response(jellyfin_data["episodes"]))
+    transport = Mock(return_value=response(jellyfin_data["movies"]))
     monkeypatch.setattr(requests, "get", transport)
-    items = list(runner.jellyfin_items(client, "a" * 32, {"IncludeItemTypes": "Episode"}))
+    items = list(runner.jellyfin_items(client, "a" * 32, {"IncludeItemTypes": "Movie"}))
     assert len(items) == 2
     params = transport.call_args.kwargs["params"]
     assert params["EnableUserData"] == "true" and params["StartIndex"] == "0"
     assert transport.call_args.kwargs["url"] == f"https://jellyfin.invalid/Users/{'a' * 32}/Items"
 
 
-
-def _missing_guid_sonarr(*, series_matches=None, episode_matches=None):
+def _keyless_radarr(*, movies=None):
     client = Mock()
-    client.get_series.return_value = (
-        [{"id": 5, "tvdbId": 99}] if series_matches is None else series_matches
-    )
-    client.get_episode.return_value = (
-        [{
-            "id": 1,
-            "seriesId": 5,
-            "tvdbId": 101,
-            "seasonNumber": 1,
-            "episodeNumber": 1,
-            "hasFile": True,
-            "episodeFileId": 10,
-        }] if episode_matches is None else episode_matches
+    client.get_movie.return_value = (
+        [
+            {
+                "id": 5,
+                "tmdbId": 99,
+                "title": "Fixture Movie",
+                "year": 2020,
+                "hasFile": True,
+                "movieFileId": 10,
+                "alternateTitles": [],
+            }
+        ]
+        if movies is None
+        else movies
     )
     return client
 
 
-def _remove_plex_episode_guid(episode):
-    for guid in list(episode._data.findall("Guid")):
-        episode._data.remove(guid)
-    episode._data.set("parentIndex", "1")
-    episode._data.set("index", "1")
-    episode._loadData(episode._data)
-    # PlexAPI lazily reloads a missing GUID attribute. Disable that reload
-    # for this fixture so getattr(..., default) sees the attribute as absent.
-    episode._reload = lambda *args, **kwargs: None
-
-
-def test_plex_missing_episode_guid_resolves_by_series_tvdb_and_episode_number(
-    env, plex_client
-):
-    server, episodes, _, _ = plex_client
-    _remove_plex_episode_guid(episodes[0])
-    sonarr = _missing_guid_sonarr()
-
-    eligible = runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
-    )
-
-    assert eligible == {99: {101, 102}}
-    sonarr.get_series.assert_called_once_with(id_=99, tvdb=True)
-    sonarr.get_episode.assert_called_once_with(id_=5, series=True)
-    state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
-    assert state["pending"]["1"]["series_tvdb"] == 99
-    assert state["pending"]["1"]["episode_tvdb"] == 101
-
-
-@pytest.mark.parametrize(
-    "series_matches,episode_matches",
-    [
-        ([{"id": 5, "tvdbId": 99}, {"id": 6, "tvdbId": 99}], None),
-        (None, [
-            {
-                "id": 1, "seriesId": 5, "tvdbId": 101,
-                "seasonNumber": 1, "episodeNumber": 1,
-            },
-            {
-                "id": 2, "seriesId": 5, "tvdbId": 999,
-                "seasonNumber": 1, "episodeNumber": 1,
-            },
-        ]),
-        ([{"id": 5, "tvdbId": 100}], None),
-    ],
-)
-def test_plex_missing_episode_guid_refuses_ambiguous_or_conflicting_sonarr_matches(
-    env, plex_client, series_matches, episode_matches
-):
-    _, episodes, _, _ = plex_client
-    _remove_plex_episode_guid(episodes[0])
-    sonarr = _missing_guid_sonarr(
-        series_matches=series_matches, episode_matches=episode_matches
-    )
-
-    eligible = runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
-    )
-
-    assert eligible == {99: {102}}
-    assert any(
-        "Plex series Fixture Show, Episode One retained: missing or ambiguous TVDB identifiers." in reason
-        for reason in eligible.exclusions
-    )
-    if series_matches is not None and len(series_matches) != 1:
-        sonarr.get_episode.assert_not_called()
-
-
-def test_plex_missing_episode_guid_warning_uses_show_and_episode_titles(
-    env, plex_client
-):
-    _, episodes, _, _ = plex_client
-    _remove_plex_episode_guid(episodes[0])
-
-    eligible = runner.discover_plex(env, 2)
-
-    assert (
-        "Plex series Fixture Show, Episode One retained: "
-        "missing or ambiguous TVDB identifiers."
-    ) in eligible.exclusions
-
-
-def _keyless_plex_event(history_key, *, title="Fixture Show", season="1", number="1",
-                        episode_title="Plex Episode", viewed_at=None):
+def _keyless_plex_event(history_key, *, title="Fixture Movie", year="2020", viewed_at=None):
     event = Mock(ratingKey=None, viewedAt=viewed_at or int((NOW - timedelta(days=3)).timestamp()))
-    event._data = type("PlexHistoryData", (), {
-        "attrib": {
-            "historyKey": history_key,
-            "librarySectionID": "2",
-            "type": "episode",
-            "grandparentTitle": title,
-            "title": episode_title,
-            "parentIndex": season,
-            "index": number,
-        }
-    })()
+    event._data = type(
+        "PlexHistoryData",
+        (),
+        {
+            "attrib": {
+                "historyKey": history_key,
+                "librarySectionID": "2",
+                "type": "movie",
+                "title": title,
+                "year": year,
+            }
+        },
+    )()
     return event
 
 
-def _keyless_sonarr(series_title="Fixture Show", *, alternate_titles=None, has_file=True):
-    client = Mock()
-    client.get_series.return_value = [{
-        "id": 5,
-        "tvdbId": 99,
-        "title": series_title,
-        "alternateTitles": alternate_titles or [],
-        "tags": [],
-    }]
-    client.get_episode.return_value = [{
-        "id": 1,
-        "seriesId": 5,
-        "tvdbId": 101,
-        "seasonNumber": 1,
-        "episodeNumber": 1,
-        "title": "Sonarr Episode",
-        "hasFile": has_file,
-        "episodeFileId": 10 if has_file else 0,
-    }]
-    return client
-
-
-def test_keyless_plex_history_matches_sonarr_by_season_episode_not_episode_title(
-    env, plex_client
-):
-    server, _, _, _ = plex_client
+def test_keyless_plex_history_matches_radarr_by_title_and_year(env, plex_client):
+    server, _, _ = plex_client
     server.history.side_effect = lambda **kwargs: [
-        _keyless_plex_event(
-            "/status/sessions/history/9001",
-            episode_title="Plex's Different Episode Title",
-        )
+        _keyless_plex_event("/status/sessions/history/9001")
     ]
-    sonarr = _keyless_sonarr()
-    eligible = runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
-    )
-    assert eligible == {99: {101}}
-    assert sonarr.get_episode.call_args.kwargs == {"id_": 5, "series": True}
+    radarr = _keyless_radarr()
+    eligible = runner.discover_plex(env, 2, radarr_tags={99: {"delete"}}, radarr_client=radarr)
+    assert eligible == {99}
     state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
-    assert state["keyless"]["pending"]["99:101"]["episode_title"] == (
-        "Plex's Different Episode Title"
-    )
+    assert state["keyless"]["pending"]["99"]["title"] == "Fixture Movie"
 
 
-def test_keyless_plex_history_matches_sonarr_alternate_series_title(
-    env, plex_client
-):
-    server, _, _, _ = plex_client
+def test_keyless_plex_history_matches_radarr_alternate_title(env, plex_client):
+    server, _, _ = plex_client
     server.history.side_effect = lambda **kwargs: [
         _keyless_plex_event("/status/sessions/history/9002")
     ]
-    sonarr = _keyless_sonarr(
-        "Canonical Fixture Name",
-        alternate_titles=[{"title": "Fixture Show"}],
+    radarr = _keyless_radarr(
+        movies=[
+            {
+                "id": 5,
+                "tmdbId": 99,
+                "title": "Canonical Fixture Name",
+                "year": 2020,
+                "hasFile": True,
+                "movieFileId": 10,
+                "alternateTitles": [{"title": "Fixture Movie"}],
+            }
+        ]
     )
-    eligible = runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
-    )
-    assert eligible == {99: {101}}
+    eligible = runner.discover_plex(env, 2, radarr_tags={99: {"delete"}}, radarr_client=radarr)
+    assert eligible == {99}
 
 
-def test_keyless_plex_history_without_sonarr_file_is_recorded_as_already_removed(
-    env, plex_client
-):
-    server, _, _, _ = plex_client
+def test_keyless_plex_history_without_radarr_file_is_recorded_as_already_removed(env, plex_client):
+    server, _, _ = plex_client
     server.history.side_effect = lambda **kwargs: [
         _keyless_plex_event("/status/sessions/history/9003")
     ]
-    sonarr = _keyless_sonarr(has_file=False)
-    eligible = runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
+    radarr = _keyless_radarr(
+        movies=[
+            {
+                "id": 5,
+                "tmdbId": 99,
+                "title": "Fixture Movie",
+                "year": 2020,
+                "hasFile": False,
+                "movieFileId": 0,
+                "alternateTitles": [],
+            }
+        ]
     )
+    eligible = runner.discover_plex(env, 2, radarr_tags={99: {"delete"}}, radarr_client=radarr)
     assert not eligible
     state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
     assert state["keyless"]["resolved"]["/status/sessions/history/9003"]["status"] == "no_file"
     assert state["keyless"]["pending"] == {}
 
 
-def test_keyless_plex_history_without_episode_number_remains_unresolved(
-    env, plex_client
-):
-    server, _, _, _ = plex_client
+def test_keyless_plex_history_without_year_remains_unresolved(env, plex_client):
+    server, _, _ = plex_client
     server.history.side_effect = lambda **kwargs: [
-        _keyless_plex_event(
-            "/status/sessions/history/9004", number=None
-        )
+        _keyless_plex_event("/status/sessions/history/9004", year=None)
     ]
-    sonarr = _keyless_sonarr()
-    eligible = runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
-    )
+    radarr = _keyless_radarr()
+    eligible = runner.discover_plex(env, 2, radarr_tags={99: {"delete"}}, radarr_client=radarr)
     assert not eligible
     state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
     assert "/status/sessions/history/9004" in state["keyless"]["unresolved"]
-    assert "missing or invalid" in state["keyless"]["unresolved"][
-        "/status/sessions/history/9004"
-    ]["reason"]
 
 
-def test_keyless_plex_history_without_sonarr_series_is_persisted_for_retry(
-    env, plex_client
-):
-    server, _, _, _ = plex_client
+def test_keyless_plex_history_without_radarr_movie_is_persisted_for_retry(env, plex_client):
+    server, _, _ = plex_client
     server.history.side_effect = lambda **kwargs: [
         _keyless_plex_event("/status/sessions/history/9005")
     ]
-    sonarr = _keyless_sonarr()
-    sonarr.get_series.return_value = []
-    assert not runner.discover_plex(env, 2, sonarr_client=sonarr)
+    radarr = _keyless_radarr(movies=[])
+    assert not runner.discover_plex(env, 2, radarr_client=radarr)
     state = json.loads(Path(env["PLEX_HISTORY_STATE_FILE"]).read_text())
     assert "/status/sessions/history/9005" in state["keyless"]["unresolved"]
 
-    sonarr.get_series.return_value = [{
-        "id": 5, "tvdbId": 99, "title": "Fixture Show",
-        "alternateTitles": [], "tags": [],
-    }]
-    eligible = runner.discover_plex(
-        env, 2, sonarr_tags={99: {"delete"}}, sonarr_client=sonarr
-    )
-    assert eligible == {99: {101}}
+    radarr.get_movie.return_value = [
+        {
+            "id": 5,
+            "tmdbId": 99,
+            "title": "Fixture Movie",
+            "year": 2020,
+            "hasFile": True,
+            "movieFileId": 10,
+            "alternateTitles": [],
+        }
+    ]
+    eligible = runner.discover_plex(env, 2, radarr_tags={99: {"delete"}}, radarr_client=radarr)
+    assert eligible == {99}

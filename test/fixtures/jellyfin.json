@@ -1,13 +1,38 @@
 {
-  "series": {
-    "Items": [{"Id": "series-a", "ProviderIds": {"Tvdb": "99"}, "UserData": {"IsFavorite": false}}],
-    "TotalRecordCount": 1,
-    "StartIndex": 0
-  },
-  "episodes": {
+  "movies": {
     "Items": [
-      {"Id": "episode-a", "SeriesId": "series-a", "ProviderIds": {"Tvdb": "101"}, "UserData": {"Played": true, "IsFavorite": false, "PlaybackPositionTicks": 0, "LastPlayedDate": "2025-01-01T12:00:00Z"}},
-      {"Id": "episode-b", "SeriesId": "series-a", "ProviderIds": {"Tvdb": "102"}, "UserData": {"Played": true, "IsFavorite": false, "PlaybackPositionTicks": 0, "LastPlayedDate": "2025-01-01T12:00:00Z"}}
+      {
+        "Id": "movie-a",
+        "Name": "Fixture Movie",
+        "ProductionYear": 2020,
+        "ProviderIds": {"Tmdb": "99", "Imdb": "tt0000099"},
+        "UserData": {
+          "Played": true,
+          "IsFavorite": false,
+          "PlaybackPositionTicks": 0,
+          "LastPlayedDate": "2025-01-01T12:00:00Z"
+        },
+        "Path": "/jellyfin/Fixture Movie (2020)/fixture.mkv",
+        "MediaSources": [
+          {"Path": "/jellyfin/Fixture Movie (2020)/fixture.mkv", "Size": 1000, "IsRemote": false}
+        ]
+      },
+      {
+        "Id": "movie-b",
+        "Name": "Second Movie",
+        "ProductionYear": 2021,
+        "ProviderIds": {"Tmdb": "100", "Imdb": "tt0000100"},
+        "UserData": {
+          "Played": true,
+          "IsFavorite": false,
+          "PlaybackPositionTicks": 0,
+          "LastPlayedDate": "2025-01-01T12:00:00Z"
+        },
+        "Path": "/jellyfin/Second Movie (2021)/second.mkv",
+        "MediaSources": [
+          {"Path": "/jellyfin/Second Movie (2021)/second.mkv", "Size": 2000, "IsRemote": false}
+        ]
+      }
     ],
     "TotalRecordCount": 2,
     "StartIndex": 0

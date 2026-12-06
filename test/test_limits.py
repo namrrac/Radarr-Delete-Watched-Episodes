@@ -1,74 +1,114 @@
 import json
+from copy import deepcopy
 from unittest.mock import Mock
 
 import pytest
 
-from cleanup_plan import attach_file_metadata, execute_plans, plan_series
-from delete_watched_episodes import main
+from cleanup_plan import attach_file_metadata, execute_plans, plan_movie
+from delete_watched_movies import main
 
 
 @pytest.fixture
-def large_plan(client, sonarr_data):
-    episodes = [
-        {**sonarr_data["episodes"][0], "id": i + 1, "tvdbId": 101 + i, "episodeFileId": 10 + i}
+def large_client(radarr_data):
+    client = Mock()
+    movies = [
+        {
+            **radarr_data["movies"][0],
+            "id": i + 1,
+            "tmdbId": 99 + i,
+            "movieFileId": 10 + i,
+            "title": f"Movie {i + 1}",
+        }
+        for i in range(11)
+    ]
+    files = [
+        {
+            **radarr_data["files"][0],
+            "id": 10 + i,
+            "movieId": i + 1,
+            "path": f"/movies/movie-{10 + i}.mkv",
+            "size": 1000,
+        }
         for i in range(11)
     ]
 
-    def get_episode(id_, series=False):
-        if series:
-            return [dict(item) for item in episodes]
-        return dict(next((item for item in episodes if item["id"] == id_), {}))
+    def get_movie(id_=None, tmdb=False):
+        if tmdb:
+            return deepcopy([movie for movie in movies if movie["tmdbId"] == id_])
+        if id_ is not None:
+            return deepcopy(next((movie for movie in movies if movie["id"] == id_), {}))
+        return deepcopy(movies)
 
-    def update_episode(id_, payload):
-        item = next(item for item in episodes if item["id"] == id_)
-        item.update(payload)
-        return {"id": id_, **payload}
+    def update_movie(data):
+        movie = next((item for item in movies if item["id"] == data.get("id")), None)
+        if movie is None:
+            return {}
+        movie.update(deepcopy(data))
+        return deepcopy(movie)
 
-    client.get_episode.side_effect = get_episode
-    client.upd_episode.side_effect = update_episode
-    client.get_episode_file.side_effect = lambda file_id: {
-        **sonarr_data["file"],
-        "id": file_id,
-        "path": f"/tv/episode-{file_id}.mkv",
-    }
+    def get_movie_file(file_id):
+        return deepcopy(next((item for item in files if item["id"] == file_id), {}))
 
-    plans, _ = plan_series(5, episodes, set(range(101, 112)))
-    return attach_file_metadata(client, plans)[0]
+    client.get_movie.side_effect = get_movie
+    client.upd_movie.side_effect = update_movie
+    client.get_movie_file.side_effect = get_movie_file
+    client.del_movie_file.return_value = None
+    return client
 
 
-def test_zero_file_limit_allows_more_than_default_cap(client, large_plan):
+@pytest.fixture
+def large_plan(large_client):
+    plans = []
+    for i in range(11):
+        selected, _ = plan_movie(i + 1, large_client.get_movie(id_=i + 1), 99 + i)
+        plans.extend(selected)
+    return attach_file_metadata(large_client, plans)[0]
+
+
+def test_zero_file_limit_allows_more_than_default_cap(large_client, large_plan):
     with pytest.raises(ValueError, match="limit"):
-        execute_plans(client, large_plan, apply=True, revalidate=lambda p: True)
-    client.upd_episode.assert_not_called()
-    results = execute_plans(client, large_plan, apply=True, max_files=0, revalidate=lambda p: True)
+        execute_plans(large_client, large_plan, apply=True, revalidate=lambda p: True)
+    large_client.upd_movie.assert_not_called()
+    results = execute_plans(
+        large_client, large_plan, apply=True, max_files=0, revalidate=lambda p: True
+    )
     assert all(result["status"] == "deleted" for result in results)
-    assert client.del_episode_file.call_count == 11
+    assert large_client.del_movie_file.call_count == 11
 
 
-def test_zero_byte_limit_allows_more_than_default_cap(client, sonarr_data):
-    client.get_episode_file.return_value["size"] = 20_000_000_000
-    plans, _ = plan_series(5, sonarr_data["episodes"], {101, 102})
-    plans, _ = attach_file_metadata(client, plans)
+def test_zero_byte_limit_allows_more_than_default_cap(large_client):
+    selected, _ = plan_movie(1, large_client.get_movie(id_=1), 99)
+    file_id = selected[0].file_id
+    original = large_client.get_movie_file.side_effect
+
+    def get_file(id_):
+        data = original(id_)
+        if id_ == file_id:
+            data["size"] = 20_000_000_000
+        return data
+
+    large_client.get_movie_file.side_effect = get_file
+    plans = attach_file_metadata(large_client, selected)[0]
     with pytest.raises(ValueError, match="limit"):
-        execute_plans(client, plans, apply=True, revalidate=lambda p: True)
-    client.upd_episode.assert_not_called()
-    results = execute_plans(client, plans, apply=True, max_bytes=0, revalidate=lambda p: True)
+        execute_plans(large_client, plans, apply=True, revalidate=lambda p: True)
+    large_client.upd_movie.assert_not_called()
+    results = execute_plans(large_client, plans, apply=True, max_bytes=0, revalidate=lambda p: True)
     assert results[0]["status"] == "deleted"
 
 
 @pytest.mark.parametrize(
     "limits", [{"max_files": 0, "max_bytes": 1000}, {"max_files": 1, "max_bytes": 0}]
 )
-def test_disabling_one_limit_preserves_the_other(client, large_plan, limits):
+def test_disabling_one_limit_preserves_the_other(large_client, large_plan, limits):
     with pytest.raises(ValueError, match="limit"):
-        execute_plans(client, large_plan, apply=True, revalidate=lambda p: True, **limits)
-    client.upd_episode.assert_not_called()
-    client.del_episode_file.assert_not_called()
+        execute_plans(large_client, large_plan, apply=True, revalidate=lambda p: True, **limits)
+    large_client.upd_movie.assert_not_called()
+    large_client.del_movie_file.assert_not_called()
 
 
-def test_disabled_caps_still_require_fresh_eligibility(client, large_plan):
+def test_disabled_caps_still_require_fresh_eligibility(large_client, large_plan):
     results = execute_plans(
-        client,
+        large_client,
         large_plan,
         apply=True,
         max_files=0,
@@ -77,8 +117,8 @@ def test_disabled_caps_still_require_fresh_eligibility(client, large_plan):
     )
     assert results[0]["status"] == "blocked"
     assert all(result["status"] == "not_attempted" for result in results[1:])
-    client.upd_episode.assert_not_called()
-    client.del_episode_file.assert_not_called()
+    large_client.upd_movie.assert_not_called()
+    large_client.del_movie_file.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -88,20 +128,20 @@ def test_disabled_caps_still_require_fresh_eligibility(client, large_plan):
         (["--apply", "--max-files", "0"], {"MAX_FILES": "1"}),
     ],
 )
-def test_file_limit_zero_from_environment_or_cli(env, client, large_plan, capsys, argv, settings):
+def test_file_limit_zero_from_environment_or_cli(env, large_client, capsys, argv, settings):
     env.update(settings)
     assert (
         main(
             ["--json", *argv],
             env=env,
-            discover=lambda env: {99: set(range(101, 112))},
-            client_factory=lambda *args: client,
+            discover=lambda env: set(range(99, 110)),
+            client_factory=lambda *args: large_client,
         )
         == 0
     )
     report = json.loads(capsys.readouterr().out)
     assert report["limits"] == {"max_files": 0, "max_bytes": 10_000_000_000}
-    assert client.del_episode_file.call_count == 11
+    assert large_client.del_movie_file.call_count == 11
 
 
 @pytest.mark.parametrize(
@@ -113,19 +153,26 @@ def test_file_limit_zero_from_environment_or_cli(env, client, large_plan, capsys
 )
 def test_byte_limit_zero_from_environment_or_cli(env, client, capsys, argv, settings):
     env.update(settings)
-    client.get_episode_file.return_value["size"] = 20_000_000_000
+    original = client.get_movie_file.side_effect
+
+    def get_file(id_):
+        data = original(id_)
+        data["size"] = 20_000_000_000
+        return data
+
+    client.get_movie_file.side_effect = get_file
     assert (
         main(
             ["--json", *argv],
             env=env,
-            discover=lambda env: {99: {101, 102}},
+            discover=lambda env: {99},
             client_factory=lambda *args: client,
         )
         == 0
     )
     report = json.loads(capsys.readouterr().out)
     assert report["limits"] == {"max_files": 10, "max_bytes": 0}
-    client.del_episode_file.assert_called_once_with(10)
+    client.del_movie_file.assert_called_once_with(10)
 
 
 def test_cli_can_reenable_a_disabled_environment_limit(env, client, capsys):
@@ -134,14 +181,14 @@ def test_cli_can_reenable_a_disabled_environment_limit(env, client, capsys):
         main(
             ["--json", "--apply", "--max-bytes", "999"],
             env=env,
-            discover=lambda env: {99: {101, 102}},
+            discover=lambda env: {99},
             client_factory=lambda *args: client,
         )
         == 1
     )
     assert "limit" in json.loads(capsys.readouterr().out)["reason"]
-    client.upd_episode.assert_not_called()
-    client.del_episode_file.assert_not_called()
+    client.upd_movie.assert_not_called()
+    client.del_movie_file.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -160,9 +207,7 @@ def test_invalid_environment_limits_stop_before_network(env, capsys, field, valu
     discover, factory = Mock(), Mock()
     assert (
         main(
-            [
-                "--json",
-            ],
+            ["--json"],
             env=env,
             discover=discover,
             client_factory=factory,
@@ -187,15 +232,13 @@ def test_preview_reports_both_disabled_limits(env, client, capsys):
     env.update(MAX_FILES="0", MAX_BYTES="0")
     assert (
         main(
-            [
-                "--json",
-            ],
+            ["--json"],
             env=env,
-            discover=lambda env: {99: {101, 102}},
+            discover=lambda env: {99},
             client_factory=lambda *args: client,
         )
         == 0
     )
     assert json.loads(capsys.readouterr().out)["limits"] == {"max_files": 0, "max_bytes": 0}
-    client.upd_episode.assert_not_called()
-    client.del_episode_file.assert_not_called()
+    client.upd_movie.assert_not_called()
+    client.del_movie_file.assert_not_called()

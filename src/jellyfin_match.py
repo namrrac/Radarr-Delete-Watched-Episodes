@@ -1,15 +1,35 @@
-"""Conservative, read-only Sonarr lookups for missing Jellyfin TVDB IDs."""
+"""Conservative, read-only Radarr lookups for missing Jellyfin movie TMDB IDs."""
 
-from pathlib import PurePosixPath
+from pathlib import PurePosixPath, PureWindowsPath
 
 from cleanup_plan import CleanupError, positive_id
 
 
-def tvdb_id(value):
+def tmdb_id(value):
     try:
         return positive_id(value)
     except ValueError:
         return None
+
+
+def imdb_id(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value.startswith("tt") or not value[2:].isascii() or not value[2:].isdigit():
+        return None
+    return value
+
+
+def _path(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    posix, windows = PurePosixPath(value), PureWindowsPath(value)
+    if posix.is_absolute():
+        return posix
+    if windows.is_absolute():
+        return windows
+    return None
 
 
 def relative_path(path, root):
@@ -27,7 +47,7 @@ def relative_path(path, root):
 
 def records(data):
     if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
-        raise CleanupError("Sonarr fallback lookup returned incomplete metadata.")
+        raise CleanupError("Radarr fallback lookup returned incomplete metadata.")
     return data
 
 
@@ -37,117 +57,80 @@ class JellyfinMatcher:
     def __init__(self, client):
         self.client = client
         self.catalog = None
-        self.series_cache = {}
-        self.episode_cache = {}
+        self.movie_cache = {}
         self.file_cache = {}
 
-    def series(self, show):
-        if not isinstance(show, dict):
+    def movie(self, item):
+        if not isinstance(item, dict):
             return None
-        providers = show.get("ProviderIds") or {}
-        tvdb = tvdb_id(providers.get("Tvdb"))
-        imdb = providers.get("Imdb")
-        key = (show["Id"], tvdb, imdb)
-        if key in self.series_cache:
-            return self.series_cache[key]
-        if tvdb is None and (
-            not isinstance(imdb, str)
-            or not imdb.startswith("tt")
-            or not imdb[2:].isascii()
-            or not imdb[2:].isdigit()
-        ):
+        providers = item.get("ProviderIds") or {}
+        tmdb = tmdb_id(providers.get("Tmdb"))
+        imdb = imdb_id(providers.get("Imdb"))
+        key = (item["Id"], tmdb, imdb)
+        if key in self.movie_cache:
+            return self.movie_cache[key]
+        if tmdb is not None or imdb is None:
             return None
         if self.catalog is None:
-            self.catalog = records(self.client.get_series())
-        matches = [
-            item
-            for item in self.catalog
-            if (tvdb_id(item.get("tvdbId")) == tvdb if tvdb else item.get("imdbId") == imdb)
-        ]
+            self.catalog = records(self.client.get_movie())
+        matches = [candidate for candidate in self.catalog if candidate.get("imdbId") == imdb]
         match = matches[0] if len(matches) == 1 else None
-        if match is not None and (
-            tvdb_id(match.get("id")) is None
-            or tvdb_id(match.get("tvdbId")) is None
-            or (tvdb is not None and imdb and match.get("imdbId") != imdb)
-        ):
-            match = None
-        self.series_cache[key] = match
+        if match is not None:
+            try:
+                positive_id(match.get("id"))
+                positive_id(match.get("tmdbId"))
+            except ValueError:
+                match = None
+            if match is not None and match.get("hasFile") is not True:
+                match = None
+        self.movie_cache[key] = match
         return match
 
-    def match(self, show, episode):
-        """Require a unique series, numbering, relative file path and byte size."""
-        season, number = episode.get("ParentIndexNumber"), episode.get("IndexNumber")
-        if (
-            type(season) is not int
-            or type(number) is not int
-            or season < 0
-            or number < 0
-            or episode.get("IndexNumberEnd", number) not in (None, number)
-        ):
+    def match(self, item):
+        """Require a unique IMDb match, a single local source and an exact file."""
+        path = _path(item.get("Path"))
+        if path is None:
             return None
-        relative = relative_path(episode.get("Path"), show.get("Path"))
-        sources = episode.get("MediaSources")
-        if not relative or not isinstance(sources, list) or len(sources) != 1:
+        sources = item.get("MediaSources")
+        if not isinstance(sources, list) or len(sources) != 1:
             return None
         source = sources[0]
         if (
             not isinstance(source, dict)
-            or source.get("Path") != episode.get("Path")
+            or source.get("Path") != item.get("Path")
             or source.get("IsRemote") is not False
             or type(source.get("Size")) is not int
             or source["Size"] <= 0
         ):
             return None
-        series = self.series(show)
-        if series is None:
+        movie = self.movie(item)
+        if movie is None:
             return None
-        series_id = positive_id(series["id"])
-        if series_id not in self.episode_cache:
-            self.episode_cache[series_id] = records(
-                self.client.get_episode(id_=series_id, series=True)
-            )
-        episodes = self.episode_cache[series_id]
-        matches = [
-            item
-            for item in episodes
-            if type(item.get("seasonNumber")) is int
-            and type(item.get("episodeNumber")) is int
-            and item["seasonNumber"] == season
-            and item["episodeNumber"] == number
-        ]
-        if len(matches) != 1:
+        try:
+            movie_id = positive_id(movie.get("id"))
+            tmdb = positive_id(movie.get("tmdbId"))
+            file_id = positive_id(movie.get("movieFileId"))
+        except ValueError:
             return None
-        match = matches[0]
-        episode_id, file_id = tvdb_id(match.get("tvdbId")), tvdb_id(match.get("episodeFileId"))
-        existing_id = tvdb_id((episode.get("ProviderIds") or {}).get("Tvdb"))
-        if (
-            not episode_id
-            or not file_id
-            or match.get("hasFile") is not True
-            or tvdb_id(match.get("seriesId")) != series_id
-            or (existing_id is not None and existing_id != episode_id)
-        ):
+        if movie_id not in self.file_cache:
+            file = self.client.get_movie_file(file_id)
+            if (
+                not isinstance(file, dict)
+                or tmdb_id(file.get("id")) != file_id
+                or tmdb_id(file.get("movieId")) != movie_id
+                or type(file.get("size")) is not int
+                or file["size"] != source["Size"]
+            ):
+                self.file_cache[movie_id] = None
+            else:
+                file_path = _path(file.get("path"))
+                if file_path is None or file_path.name != path.name:
+                    self.file_cache[movie_id] = None
+                else:
+                    self.file_cache[movie_id] = file
+        file = self.file_cache[movie_id]
+        if file is None or tmdb_id(file.get("id")) != file_id:
             return None
-        # Combined files/range entries need complete watch evidence for all
-        # members; do not infer that evidence from one Jellyfin episode.
-        members = [item for item in episodes if tvdb_id(item.get("episodeFileId")) == file_id]
-        if len(members) != 1:
+        if imdb_id((item.get("ProviderIds") or {}).get("Imdb")) != imdb_id(movie.get("imdbId")):
             return None
-        if series_id not in self.file_cache:
-            self.file_cache[series_id] = records(
-                self.client.get_episode_file(series_id, series=True)
-            )
-        files = self.file_cache[series_id]
-        path_matches = [item for item in files if item.get("relativePath") == relative]
-        id_matches = [item for item in files if tvdb_id(item.get("id")) == file_id]
-        if len(path_matches) != 1 or len(id_matches) != 1 or path_matches[0] != id_matches[0]:
-            return None
-        file = path_matches[0]
-        if (
-            tvdb_id(file.get("seriesId")) != series_id
-            or type(file.get("size")) is not int
-            or file["size"] != source["Size"]
-            or relative_path(file.get("path"), series.get("path")) != relative
-        ):
-            return None
-        return positive_id(series["tvdbId"]), episode_id
+        return tmdb

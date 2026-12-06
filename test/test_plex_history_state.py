@@ -5,8 +5,8 @@ import pytest
 from cleanup_plan import CleanupError
 from plex_history_state import (
     commit_history_batch,
-    complete_pending,
     complete_keyless_pending,
+    complete_pending,
     load_state,
     reconcile_keyless_history,
 )
@@ -46,10 +46,9 @@ def test_batch_records_pending_and_checkpoint_together(tmp_path):
 def test_pending_metadata_is_cached_and_refreshed_for_same_playback(tmp_path):
     path = tmp_path / "history.json"
     metadata = {
-        "series_tvdb": 99,
-        "episode_tvdb": 101,
+        "tmdb": 99,
+        "imdb": "tt0000099",
         "genres": ["Delete"],
-        "show_rating_key": 5,
         "complete": True,
     }
     state = commit_history_batch(
@@ -73,10 +72,9 @@ def test_pending_metadata_is_cached_and_refreshed_for_same_playback(tmp_path):
 def test_new_playback_without_valid_metadata_discards_old_cache(tmp_path):
     path = tmp_path / "history.json"
     metadata = {
-        "series_tvdb": 99,
-        "episode_tvdb": 101,
+        "tmdb": 99,
+        "imdb": "tt0000099",
         "genres": ["Delete"],
-        "show_rating_key": 5,
         "complete": True,
     }
     commit_history_batch(
@@ -138,7 +136,7 @@ def test_completed_event_is_not_reopened_by_same_or_older_history(tmp_path):
     assert state["completed"]["101"]["viewed_at"] == 1000
 
 
-def test_newer_rewatch_reopens_completed_episode(tmp_path):
+def test_newer_rewatch_reopens_completed_movie(tmp_path):
     path = tmp_path / "history.json"
     commit_history_batch(path, [{"rating_key": 101, "viewed_at": 1000}])
     assert complete_pending(path, 101, 1000, 2000)
@@ -188,12 +186,14 @@ def test_invalid_batch_does_not_change_existing_state(tmp_path):
         "{not json",
         json.dumps({"version": 99, "checkpoint": None, "pending": {}, "completed": {}}),
         json.dumps({"version": 1, "checkpoint": "bad", "pending": {}, "completed": {}}),
-        json.dumps({
-            "version": 1,
-            "checkpoint": None,
-            "pending": {"101": {"rating_key": 101}},
-            "completed": {},
-        }),
+        json.dumps(
+            {
+                "version": 1,
+                "checkpoint": None,
+                "pending": {"101": {"rating_key": 101}},
+                "completed": {},
+            }
+        ),
     ],
 )
 def test_corrupt_or_unsupported_state_fails_closed(tmp_path, contents):
@@ -204,16 +204,13 @@ def test_corrupt_or_unsupported_state_fails_closed(tmp_path, contents):
         load_state(path)
 
 
-
 def test_keyless_batch_is_persisted_with_checkpoint(tmp_path):
     path = tmp_path / "history.json"
     event = {
         "history_key": "/status/sessions/history/2484",
         "viewed_at": 1000,
-        "series_title": "Fixture Show",
-        "episode_title": "Pilot",
-        "season_number": 1,
-        "episode_number": 1,
+        "title": "Fixture Movie",
+        "year": 2020,
     }
     state = commit_history_batch(path, [], keyless_events=[event])
     assert state["checkpoint"] == 1000
@@ -225,29 +222,28 @@ def test_keyless_event_reconciles_to_pending_and_completes(tmp_path):
     event = {
         "history_key": "/status/sessions/history/2484",
         "viewed_at": 1000,
-        "series_title": "Fixture Show",
-        "episode_title": "Plex Episode Name",
-        "season_number": 1,
-        "episode_number": 1,
+        "title": "Fixture Movie",
+        "year": 2020,
     }
     commit_history_batch(path, [], keyless_events=[event])
     state = reconcile_keyless_history(
         path,
-        [{
-            "history_key": event["history_key"],
-            "status": "pending",
-            "series_tvdb": 99,
-            "episode_tvdb": 101,
-            "sonarr_title": "Fixture Show",
-            "sonarr_episode_title": "Sonarr Episode Name",
-        }],
+        [
+            {
+                "history_key": event["history_key"],
+                "status": "pending",
+                "tmdb": 99,
+                "radarr_title": "Radarr Movie Name",
+            }
+        ],
     )
     assert state["keyless"]["unresolved"] == {}
-    assert state["keyless"]["pending"]["99:101"]["viewed_at"] == 1000
-    assert complete_keyless_pending(path, 99, 101, 1000, 2000)
+    assert state["keyless"]["pending"]["99"]["viewed_at"] == 1000
+    assert state["keyless"]["pending"]["99"]["radarr_title"] == "Radarr Movie Name"
+    assert complete_keyless_pending(path, 99, 1000, 2000)
     state = load_state(path)
-    assert "99:101" not in state["keyless"]["pending"]
-    assert state["keyless"]["completed"]["99:101"]["viewed_at"] == 1000
+    assert "99" not in state["keyless"]["pending"]
+    assert state["keyless"]["completed"]["99"]["viewed_at"] == 1000
     assert state["keyless"]["resolved"][event["history_key"]]["status"] == "deleted"
 
 
@@ -256,10 +252,8 @@ def test_keyless_no_file_is_resolved_without_pending(tmp_path):
     event = {
         "history_key": "/status/sessions/history/2485",
         "viewed_at": 1100,
-        "series_title": "Fixture Show",
-        "episode_title": "Already Removed",
-        "season_number": 1,
-        "episode_number": 2,
+        "title": "Already Removed",
+        "year": 2021,
     }
     commit_history_batch(path, [], keyless_events=[event])
     state = reconcile_keyless_history(
@@ -275,21 +269,21 @@ def test_repeated_keyless_event_is_not_requeued_after_reconciliation(tmp_path):
     event = {
         "history_key": "/status/sessions/history/2486",
         "viewed_at": 1200,
-        "series_title": "Fixture Show",
-        "episode_title": "Pilot",
-        "season_number": 1,
-        "episode_number": 1,
+        "title": "Fixture Movie",
+        "year": 2020,
     }
     commit_history_batch(path, [], keyless_events=[event])
     reconcile_keyless_history(
         path,
-        [{
-            "history_key": event["history_key"],
-            "status": "pending",
-            "series_tvdb": 99,
-            "episode_tvdb": 101,
-        }],
+        [
+            {
+                "history_key": event["history_key"],
+                "status": "pending",
+                "tmdb": 99,
+                "radarr_title": "Fixture Movie",
+            }
+        ],
     )
     state = commit_history_batch(path, [], keyless_events=[event])
     assert not state["keyless"]["unresolved"]
-    assert state["keyless"]["pending"]["99:101"]["viewed_at"] == 1200
+    assert state["keyless"]["pending"]["99"]["viewed_at"] == 1200

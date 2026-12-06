@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import delete_watched_episodes as runner
+import delete_watched_movies as runner
 from run_logging import configure_logging, report_events
 
 
@@ -19,7 +19,7 @@ def preview(env, client):
     return runner.main(
         ["--json"],
         env=env,
-        discover=lambda env: {99: {101, 102}},
+        discover=lambda env: {99},
         client_factory=lambda *args: client,
     )
 
@@ -27,16 +27,14 @@ def preview(env, client):
 @pytest.mark.parametrize("apply", [False, True])
 def test_activity_logs_actions_and_metadata_without_routine_retention(env, client, capsys, apply):
     eligible = runner.Eligibility()
-    eligible[99] = {101, 102}
-    diagnostic = (
-        "Skipping Jellyfin episode 'Pilot' in series 'Fixture': missing episode TVDB identifier."
-    )
+    eligible.add(99)
+    diagnostic = "Skipping Jellyfin movie 'Fixture Movie (2020)': missing movie TMDB identifier."
     routine = [
-        "Plex series 99, episode 101 retained: genre policy.",
-        "Plex series 99, episode 101 retained: unwatched, in progress or inside retention.",
-        "Jellyfin series 99, episode 101 retained: ambiguous, protected, in progress or outside watch policy.",
-        "Jellyfin series 99, episode 101 retained: missing user metadata.",
-        "Series 5, file 11 retained: not every episode has eligible watch evidence.",
+        "Plex movie 99 retained: genre policy.",
+        "Plex movie 99 retained: unwatched, in progress or inside retention.",
+        "Jellyfin item movie-a retained: ambiguous, protected, in progress or outside watch policy.",
+        "Jellyfin item movie-a retained: missing user metadata.",
+        "Movie 5, file 11 retained: no eligible movie watch evidence.",
     ]
     eligible.exclusions = [diagnostic, diagnostic, *routine]
     assert (
@@ -53,17 +51,17 @@ def test_activity_logs_actions_and_metadata_without_routine_retention(env, clien
     action = "Deleted and unmonitored" if apply else "Would delete and unmonitor"
     for text in (output, contents):
         assert text.count(diagnostic) == 1
-        assert f"{action}: Fixture Show [episode.mkv] (1000 bytes)." in text
+        assert f"{action}: Fixture Movie (2020) [fixture.mkv] (1000 bytes)." in text
         assert all(reason not in text for reason in routine)
         assert '"exclusions"' not in text and '"results"' not in text
-        assert env["SONARR_KEY"] not in text and env["PLEX_TOKEN"] not in text
+        assert env["RADARR_KEY"] not in text and env["PLEX_TOKEN"] not in text
     if apply:
-        client.del_episode_file.assert_called_once_with(10)
+        client.del_movie_file.assert_called_once_with(10)
         assert "Cleanup complete: deleted 1 file(s)" in output
     else:
         assert "Dry run complete: 1 file(s) would be deleted" in output
-        client.upd_episode.assert_not_called()
-        client.del_episode_file.assert_not_called()
+        client.upd_movie.assert_not_called()
+        client.del_movie_file.assert_not_called()
 
 
 def test_json_report_is_opt_in_and_never_dumped_to_file_log(env, client, capsys):
@@ -74,12 +72,12 @@ def test_json_report_is_opt_in_and_never_dumped_to_file_log(env, client, capsys)
 
 
 def test_partial_failure_is_logged_without_raw_sdk_credentials(env, client, capsys):
-    client.del_episode_file.side_effect = TimeoutError("fixture-secret-token")
+    client.del_movie_file.side_effect = TimeoutError("fixture-secret-token")
     assert (
         runner.main(
             ["--apply", "--json"],
             env=env,
-            discover=lambda env: {99: {101, 102}},
+            discover=lambda env: {99},
             client_factory=lambda *args: client,
         )
         == 1
@@ -88,12 +86,12 @@ def test_partial_failure_is_logged_without_raw_sdk_credentials(env, client, caps
     contents = Path(env["LOG_FILE"]).read_text()
     assert report["results"][0]["status"] == "unconfirmed"
     assert (
-        "[ERROR] Cleanup unconfirmed: Fixture Show [episode.mkv]; phase delete; 2 unmonitor calls confirmed."
-        in contents
+        "[ERROR] Cleanup unconfirmed: Fixture Movie (2020) [fixture.mkv]; phase delete; "
+        "1 unmonitor calls confirmed." in contents
     )
     assert "Deleted and unmonitored" not in contents
     assert "fixture-secret-token" not in contents
-    assert env["SONARR_KEY"] not in contents and env["PLEX_TOKEN"] not in contents
+    assert env["RADARR_KEY"] not in contents and env["PLEX_TOKEN"] not in contents
 
 
 def test_configuration_error_is_logged_before_network(env, capsys):
@@ -198,7 +196,7 @@ def test_imports_create_no_log_files_or_handlers(tmp_path):
             "-c",
             (
                 "import logging, sys; before = list(logging.getLogger().handlers); "
-                "import run_logging, delete_watched_episodes; "
+                "import run_logging, delete_watched_movies; "
                 "assert logging.getLogger().handlers == before; "
                 "assert not {'plexapi', 'pyarr', 'jellyfin_apiclient_python'} & set(sys.modules)"
             ),
@@ -220,55 +218,54 @@ def test_help_does_not_create_logs(env, capsys):
     assert not Path(env["LOG_FILE"]).parent.exists()
 
 
-
 def test_authorization_policy_exclusions_are_summarized():
-    exclusions = [
-        f"Series 10, episode {number} retained: authorization policy."
-        for number in range(25)
-    ]
-    events = list(report_events({
-        "mode": "preview",
-        "planned_files": 0,
-        "planned_bytes": 0,
-        "results": [],
-        "exclusions": exclusions,
-    }))
+    exclusions = [f"Plex movie {number} retained: authorization policy." for number in range(25)]
+    events = list(
+        report_events(
+            {
+                "mode": "preview",
+                "planned_files": 0,
+                "planned_bytes": 0,
+                "results": [],
+                "exclusions": exclusions,
+            }
+        )
+    )
     messages = [message for _, message in events]
-    assert messages.count(
-        "25 episode(s) retained by authorization policy; individual routine exclusions are summarized."
-    ) == 1
-    assert not any("Series 10" in message for message in messages)
+    assert (
+        messages.count(
+            "25 movie(s) retained by authorization policy; individual routine exclusions are summarized."
+        )
+        == 1
+    )
+    assert not any("Plex movie" in message for message in messages)
     assert any("Dry run complete: 0 file(s)" in message for message in messages)
 
 
-def test_deletion_log_uses_consistent_show_and_episode_names():
+def test_deletion_log_uses_consistent_movie_names():
     report = {
         "mode": "apply",
         "planned_files": 1,
         "planned_bytes": 1000,
         "exclusions": [],
-        "results": [{
-            "status": "deleted",
-            "file_id": 10,
-            "identity": {"path": "/tv/Generic/S01E01.mkv", "size": 1000},
-            "display": {
-                "show_title": "In The City",
-                "episodes": [{
-                    "season": 1,
-                    "number": 1,
-                    "title": "A New Perspective",
-                }],
-            },
-        }],
+        "results": [
+            {
+                "status": "deleted",
+                "file_id": 10,
+                "movie_id": 5,
+                "identity": {"path": "/movies/Generic/movie.mkv", "size": 1000},
+                "display": {
+                    "movie_title": "In The City",
+                    "year": 2020,
+                },
+            }
+        ],
     }
     messages = [message for _, message in report_events(report)]
-    assert (
-        "Deleted and unmonitored: In The City - S01E01 - A New Perspective "
-        "[S01E01.mkv] (1000 bytes)." in messages
-    )
+    assert "Deleted and unmonitored: In The City (2020) [movie.mkv] (1000 bytes)." in messages
 
 
-
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset is unavailable")
 def test_log_timestamps_follow_container_timezone(env):
     previous_tz = os.environ.get("TZ")
     os.environ["TZ"] = "America/Los_Angeles"

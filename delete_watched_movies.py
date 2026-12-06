@@ -8,4 +8,4 @@ from pathlib import Path
 if __name__ == "__main__":
     source_dir = Path(__file__).resolve().parent / "src"
     sys.path.insert(0, str(source_dir))
-    runpy.run_path(str(source_dir / "delete_watched_episodes.py"), run_name="__main__")
+    runpy.run_path(str(source_dir / "delete_watched_movies.py"), run_name="__main__")

@@ -1,0 +1,47 @@
+{
+  "tags": [{"id": 4, "label": "delete"}],
+  "movies": [
+    {
+      "id": 5,
+      "tmdbId": 99,
+      "imdbId": "tt0000099",
+      "title": "Fixture Movie",
+      "year": 2020,
+      "hasFile": true,
+      "movieFileId": 10,
+      "monitored": true,
+      "tags": [4],
+      "path": "/movies/Fixture Movie (2020)"
+    },
+    {
+      "id": 6,
+      "tmdbId": 100,
+      "imdbId": "tt0000100",
+      "title": "Second Movie",
+      "year": 2021,
+      "hasFile": true,
+      "movieFileId": 11,
+      "monitored": true,
+      "tags": [],
+      "path": "/movies/Second Movie (2021)"
+    }
+  ],
+  "files": [
+    {
+      "id": 10,
+      "movieId": 5,
+      "path": "/movies/Fixture Movie (2020)/fixture.mkv",
+      "relativePath": "fixture.mkv",
+      "size": 1000,
+      "dateAdded": "2025-01-01T00:00:00Z"
+    },
+    {
+      "id": 11,
+      "movieId": 6,
+      "path": "/movies/Second Movie (2021)/second.mkv",
+      "relativePath": "second.mkv",
+      "size": 2000,
+      "dateAdded": "2025-01-01T00:00:00Z"
+    }
+  ]
+}
