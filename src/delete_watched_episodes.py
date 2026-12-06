@@ -1318,6 +1318,7 @@ def main(argv=None, *, env=None, discover=None, client_factory=None):
                 file_size=plan.identity.size,
                 file_id=plan.file_id,
                 series_id=plan.series_id,
+                timezone_name=env.get("LOCAL_TIMEZONE", "America/Los_Angeles").strip(),
             )
 
         # Plex plans are built from one complete discovery snapshot. Plex
