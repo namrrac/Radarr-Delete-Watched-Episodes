@@ -3,7 +3,10 @@ import logging
 import os
 import subprocess
 import sys
+import time
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from unittest.mock import Mock
 
 import pytest
@@ -122,6 +125,7 @@ def test_log_level_filters_file_messages_without_filtering_stdout(env, client, c
         ("LOG_LEVEL", "unknown"),
         ("LOG_RETENTION_WEEKS", "bad"),
         ("LOG_RETENTION_WEEKS", "-1"),
+        ("LOCAL_TIMEZONE", "Not/A_Timezone"),
     ],
 )
 def test_invalid_logging_configuration_stops_before_network(env, capsys, field, value):
@@ -263,3 +267,26 @@ def test_deletion_log_uses_consistent_show_and_episode_names():
         "Deleted and unmonitored: In The City - S01E01 - A New Perspective "
         "[S01E01.mkv] (1000 bytes)." in messages
     )
+
+
+def test_log_timestamps_use_configured_local_timezone(env):
+    previous_tz = os.environ.get("TZ")
+    logger, handler = configure_logging({
+        **env,
+        "LOCAL_TIMEZONE": "America/Los_Angeles",
+    })
+    try:
+        logger.info("Timezone check.")
+        line = Path(env["LOG_FILE"]).read_text().splitlines()[-1]
+        raw_timestamp = line.split("]", 1)[0].lstrip("[")
+        logged = datetime.strptime(raw_timestamp, "%Y-%m-%d %H:%M:%S,%f")
+        expected = datetime.now(ZoneInfo("America/Los_Angeles")).replace(tzinfo=None)
+        assert abs((logged - expected).total_seconds()) < 5
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+        if previous_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = previous_tz
+        time.tzset()
